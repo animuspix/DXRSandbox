@@ -144,31 +144,25 @@ float3 FindTriArea(float3x3 triVerts)
 
 // Basic AABB intersection test from
 // https://tavianator.com/2011/ray_box.html
+// Slab test: intersect the ray with the three pairs of axis-aligned planes, then check the
+// entry/exit intervals overlap in front of the ray origin.
+// - Dividing by a zero direction component gives +/-inf, which the min/max below handle without a
+//   special case (the old version started the interval at [0, 0], so any axis with dir == 0 only
+//   hit boxes containing t = 0).
+// - Clamping the entry to 0 rejects boxes that lie entirely behind the ray.
 bool aabbHit(Ray ray, float3 aabbMin, float3 aabbMax)
 {
-    float2 tMinMax = 0.0f.xx;
+    float3 invDir = 1.0f / ray.dir;
+    float3 t0 = (aabbMin - ray.origin) * invDir;
+    float3 t1 = (aabbMax - ray.origin) * invDir;
 
-    if (ray.dir.x != 0.0f)
-    {
-        float2 tx = (float2(aabbMin.x, aabbMax.x) - ray.origin.xx) / ray.dir.xx;
-        tMinMax = tx.x < tx.y ? tx.xy : tx.yx; //  float2(min(tx.x, tx.y), max(tx.x, tx.y));
-    }
+    float3 tNear = min(t0, t1);
+    float3 tFar = max(t0, t1);
 
-    if (ray.dir.y != 0.0f)
-    {
-        float2 ty = (float2(aabbMin.y, aabbMax.y) - ray.origin.yy) / ray.dir.yy;
-        tMinMax = float2(max(tMinMax.x, min(ty.x, ty.y)), 
-                         min(tMinMax.y, max(ty.x, ty.y)));
-    }
+    float tEnter = max(max(tNear.x, tNear.y), max(tNear.z, 0.0f));
+    float tExit = min(min(tFar.x, tFar.y), tFar.z);
 
-    if (ray.dir.z != 0.0f)
-    {
-        float2 tz = (float2(aabbMin.z, aabbMax.z) - ray.origin.zz) / ray.dir.zz;
-        tMinMax = float2(max(tMinMax.x, min(tz.x, tz.y)), 
-                         min(tMinMax.y, max(tz.x, tz.y)));        
-    }
-
-    return tMinMax.x <= tMinMax.y;
+    return tEnter <= tExit;
 }
 
 //bool aabbTest(float3 pt, float3 minBounds, float3 maxBounds)
@@ -184,7 +178,7 @@ void main( uint3 DTid : SV_DispatchThreadID )
 
     float screenWidth = sharedConstants.screenAndLensOptions.screenAndTime.x;
     float screenHeight = sharedConstants.screenAndLensOptions.screenAndTime.y;
-    uint linPixID = DTid.x + (DTid.y * screenHeight);
+    uint linPixID = DTid.x + (DTid.y * uint(screenWidth)); // Row stride is the screen width
     GPU_PRNG_Channel prngChannel = prngPathStreams[linPixID];
 //
 //    // Test render! Verifying ray directions

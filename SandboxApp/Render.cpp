@@ -46,8 +46,7 @@ GPU_PRNG_Channel GetGPU_PRNG_Seed(uint64_t currentTime)
 {
 	uint64_t seed = currentTime;
 	GPU_PRNG_Channel channel = {};
-	constexpr uint8_t numSeedCycles = 2;
-	for (uint32_t i = 0; i < numSeedCycles; i += 2) // Generator implemented from Boost, see https://www.boost.org/doc/libs/1_82_0/boost/core/detail/splitmix64.hpp
+	for (uint32_t i = 0; i < GPU_PRNG_STREAM_STATE_SIZE; i += 2) // Two cycles, each output fills two state words. Generator implemented from Boost, see https://www.boost.org/doc/libs/1_82_0/boost/core/detail/splitmix64.hpp
 	{
 		seed += (0x9e3779b9ull << 32) + 0x7f4a7c15u;
 
@@ -59,8 +58,9 @@ GPU_PRNG_Channel GetGPU_PRNG_Seed(uint64_t currentTime)
 		z *= (0x94d049bbull << 32) + 0x133111ebu;
 		z ^= z >> 31;
 
-		channel.state[i] = seed & 0xffffffff; // Lower bits in first state bits of each pair
-		channel.state[i + 1] = static_cast<uint32_t>(seed & (0xffffffffull << 32)); // Upper bits in second state bits
+		// The mixed output (z) is the random number; [seed] is only the generator's counter
+		channel.state[i] = static_cast<uint32_t>(z & 0xffffffff); // Lower bits in first state bits of each pair
+		channel.state[i + 1] = static_cast<uint32_t>(z >> 32); // Upper bits in second state bits
 	};
 
 	return channel;
@@ -97,17 +97,18 @@ void GPU_PRNG_SeedAndJump(GPU_PRNG_Channel* channel, const GPU_PRNG_Channel seed
 	*channel = u;
 }
 
-void PRNGThreadInterface(uint32_t screenWidth, CPUMemory::ArrayAllocHandle<GPU_PRNG_Channel> prngState, uint32_t screenRowNdx, uint32_t screenHeight)
+// One stream per pixel, as SharedPRNG_Code.h recommends: seed once, then give each pixel the previous
+// pixel's state jumped forward by 2^64 steps, so no two pixels' sequences can overlap.
+// (Before, every pixel was seeded from the clock separately, so pixels seeded in the same tick shared a
+// sequence, and rows were indexed by height instead of width.)
+void SeedPerPixelPRNG(CPUMemory::ArrayAllocHandle<GPU_PRNG_Channel> prngState, uint32_t numPixels)
 {
-	for (uint32_t j = 0; j < screenWidth; j++)
+	const uint64_t baseSeed = std::chrono::steady_clock::now().time_since_epoch().count();
+	GPU_PRNG_Channel channel = GetGPU_PRNG_Seed(baseSeed);
+	for (uint32_t i = 0; i < numPixels; i++)
 	{
-		std::ranlux48 rngSeeder;
-
-		const uint64_t currTime = std::chrono::steady_clock::now().time_since_epoch().count();
-		rngSeeder.seed(currTime);
-
-		const GPU_PRNG_Channel prngSeed = GetGPU_PRNG_Seed(rngSeeder());
-		GPU_PRNG_SeedAndJump(&prngState[j + screenRowNdx * screenHeight], prngSeed, 16);
+		prngState[i] = channel;
+		GPU_PRNG_SeedAndJump(&channel, channel, 1);
 	}
 }
 
@@ -322,21 +323,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 
 	// GPU PRNG state (one stream per-pixel/ray-path)
 	CPUMemory::ArrayAllocHandle<GPU_PRNG_Channel> prngState = CPUMemory::AllocateArray<GPU_PRNG_Channel>(screenWidth * screenHeight);
-
-	const uint32_t groupSize = std::min(64u, std::thread::hardware_concurrency());
-	for (uint32_t i = 0; i < screenHeight; i += groupSize)
-	{
-		std::thread threads[64] = {};
-		for (uint32_t t = 0; t < groupSize; t++)
-		{
-			threads[t] = std::thread(PRNGThreadInterface, screenWidth, prngState, i + t, screenHeight);
-		}
-
-		for (uint32_t t = 0; t < groupSize; t++)
-		{
-			threads[t].join();
-		}
-	}
+	SeedPerPixelPRNG(prngState, screenWidth * screenHeight);
 
 	GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc prng_Desc;
 	prng_Desc.initForStructBuffer<GPU_PRNG_Channel>(screenWidth * screenHeight, L"prngState", prngState);
