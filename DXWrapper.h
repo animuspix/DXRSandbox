@@ -265,11 +265,12 @@ public:
 	// No other synchronization required (afaik) - double-buffering will do that for us
 	static void PresentLastFrame();
 
-	// Debug readback: copy the structured buffer called [name] (as given to NameResource) back into [dst].
+	// Debug readback: schedule a copy of the structured buffer called [name] (as given to NameResource) back into [dst].
+	// The copy is recorded on the background command-list at the end of the current frame (after every pipeline
+	// issued this frame), into a temporary staging buffer placed in the download heap. [dst] is filled during the
+	// next PresentLastFrame(), after its GPU sync, and [*onComplete] (if given) is set then.
 	// Copies min(buffer size, dst size) bytes. Returns false if no structured buffer has that name.
-	// Synchronous and slow: it waits for all submitted GPU work, so call it between frames, never per-frame.
-	// Looked up by name so it works with today's Frame/Pipeline layers; a typed Frame::Readback<T>(handle)
-	// will replace the name lookup once resources are registered on the Frame directly.
-	static bool ReadbackBuffer(LPCWSTR name, CPUMemory::ByteSpan dst);
+	// Looked up by name because the Frame/Pipeline layers don't expose the underlying resource yet.
+	static bool ScheduleReadback(LPCWSTR name, CPUMemory::ByteSpan dst, bool* onComplete = nullptr);
 };
 
