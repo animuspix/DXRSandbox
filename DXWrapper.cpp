@@ -10,6 +10,8 @@
 #include <filesystem>
 
 #include <wchar.h>
+#include <string>
+#include <algorithm>
 
 #include "CPUMemory.h"
 #include "ResourceEnums.h"
@@ -1082,9 +1084,13 @@ void DXWrapper::InsertTransition(ResourceViews beforeVariant, ResourceViews afte
 	cmdList->ResourceBarrier(1, &barrier);
 }
 
+// Debug names per resource, kept CPU-side so ReadbackBuffer can find buffers by name
+std::wstring resourceNames[maxResources];
+
 void DXWrapper::NameResourceInternal(uint64_t resrcID, LPCWSTR name)
 {
 	resources[resrcID].resrc->SetName(name);
+	resourceNames[resrcID] = name;
 }
 
 void DXWrapper::UpdateCBufferData(DataHandle<D3D_CBUFFER> handle, CPUMemory::ByteSpan data)
@@ -2460,4 +2466,120 @@ void DXWrapper::PresentLastFrame()
 	bgCmdList->Reset(bgCmdAlloc.Get(), nullptr);
 
 	numPipesIssued = 0;
+}
+
+bool DXWrapper::ReadbackBuffer(LPCWSTR name, CPUMemory::ByteSpan dst)
+{
+	// Find the named buffer
+	uint32_t resrcNdx = UINT32_MAX;
+	for (uint32_t i = 0; i < maxResources; i++)
+	{
+		if (resources[i].resrc != nullptr && resourceNames[i] == name)
+		{
+			resrcNdx = i;
+			break;
+		}
+	}
+
+	if (resrcNdx == UINT32_MAX)
+	{
+		return false;
+	}
+
+	// Structured buffers live in UAV state for their whole lifetime (they never transition), so we know their
+	// state at the end of a frame. Other resources can change state inside baked command lists.
+	assert(resources[resrcNdx].curr_variant == ResourceViews::STRUCTBUFFER_RW && "ReadbackBuffer only supports structured buffers");
+	if (resources[resrcNdx].curr_variant != ResourceViews::STRUCTBUFFER_RW)
+	{
+		return false;
+	}
+
+	ID3D12Resource* src = resources[resrcNdx].resrc.Get();
+	const D3D12_RESOURCE_DESC srcDesc = src->GetDesc();
+
+	CPUMemory::MemSize dstBytes = 0;
+	void* dstPtr = dst.Bytes(dstBytes);
+	const uint64_t copyBytes = std::min<uint64_t>(srcDesc.Width, static_cast<uint64_t>(dstBytes));
+
+	// Let all submitted work finish, so the buffer holds the last frame's results
+	GPUSync();
+
+	// CPU-visible destination. Committed rather than placed: this path is rare and debug-only, and it
+	// shouldn't eat into the RHI's own heap budget
+	D3D12_HEAP_PROPERTIES readbackHeapProps = {};
+	readbackHeapProps.Type = D3D12_HEAP_TYPE_READBACK;
+
+	D3D12_RESOURCE_DESC readbackDesc = {};
+	readbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	readbackDesc.Width = srcDesc.Width;
+	readbackDesc.Height = 1;
+	readbackDesc.DepthOrArraySize = 1;
+	readbackDesc.MipLevels = 1;
+	readbackDesc.Format = DXGI_FORMAT_UNKNOWN;
+	readbackDesc.SampleDesc.Count = 1;
+	readbackDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	readbackDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+	ComPtr<ID3D12Resource> readbackBuffer = nullptr;
+	HRESULT hr = device->CreateCommittedResource(&readbackHeapProps, D3D12_HEAP_FLAG_NONE, &readbackDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readbackBuffer));
+	assert(SUCCEEDED(hr));
+	readbackBuffer->SetName(L"readbackStaging");
+
+	// Separate allocator + list, so readbacks never disturb the background list or the baked per-pipeline lists
+	static ComPtr<ID3D12CommandAllocator> readbackAlloc = nullptr;
+	static ComPtr<ID3D12GraphicsCommandList> readbackCmdList = nullptr;
+	if (readbackAlloc == nullptr)
+	{
+		hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&readbackAlloc));
+		assert(SUCCEEDED(hr));
+
+		hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, readbackAlloc.Get(), nullptr, IID_PPV_ARGS(&readbackCmdList));
+		assert(SUCCEEDED(hr));
+		readbackCmdList->SetName(L"readbackCmdList");
+	}
+	else
+	{
+		hr = readbackAlloc->Reset(); // Safe: GPUSync() above means no readback list is still in flight
+		assert(SUCCEEDED(hr));
+
+		hr = readbackCmdList->Reset(readbackAlloc.Get(), nullptr);
+		assert(SUCCEEDED(hr));
+	}
+
+	// UAV -> copy source, copy, then back to UAV for the next frame
+	D3D12_RESOURCE_BARRIER toCopySrc = {};
+	toCopySrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	toCopySrc.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+	toCopySrc.Transition.pResource = src;
+	toCopySrc.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	toCopySrc.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	toCopySrc.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	readbackCmdList->ResourceBarrier(1, &toCopySrc);
+
+	readbackCmdList->CopyBufferRegion(readbackBuffer.Get(), 0, src, 0, srcDesc.Width);
+
+	D3D12_RESOURCE_BARRIER toUAV = toCopySrc;
+	toUAV.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	toUAV.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	readbackCmdList->ResourceBarrier(1, &toUAV);
+
+	hr = readbackCmdList->Close();
+	assert(SUCCEEDED(hr));
+
+	ID3D12CommandList* lists[1] = { readbackCmdList.Get() };
+	gfxQueue->ExecuteCommandLists(1, lists);
+	GPUSync();
+
+	// Map, copy out, unmap (empty written range: the CPU wrote nothing)
+	D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(copyBytes) };
+	void* mapped = nullptr;
+	hr = readbackBuffer->Map(0, &readRange, &mapped);
+	assert(SUCCEEDED(hr));
+
+	memcpy(dstPtr, mapped, static_cast<size_t>(copyBytes));
+
+	D3D12_RANGE writtenRange = { 0, 0 };
+	readbackBuffer->Unmap(0, &writtenRange);
+
+	return true;
 }

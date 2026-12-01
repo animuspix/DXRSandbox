@@ -264,5 +264,12 @@ public:
 	// Should probably be called at a fixed interval, once every 30/16ms
 	// No other synchronization required (afaik) - double-buffering will do that for us
 	static void PresentLastFrame();
+
+	// Debug readback: copy the structured buffer called [name] (as given to NameResource) back into [dst].
+	// Copies min(buffer size, dst size) bytes. Returns false if no structured buffer has that name.
+	// Synchronous and slow: it waits for all submitted GPU work, so call it between frames, never per-frame.
+	// Looked up by name so it works with today's Frame/Pipeline layers; a typed Frame::Readback<T>(handle)
+	// will replace the name lookup once resources are registered on the Frame directly.
+	static bool ReadbackBuffer(LPCWSTR name, CPUMemory::ByteSpan dst);
 };
 
