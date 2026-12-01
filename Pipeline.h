@@ -245,6 +245,16 @@ public:
 	// Generate the descriptor range for this pipeline - to be called after resource registration
 	void ResolveBindings();
 
+	// Pass state tracking (see Frame::ResolvePassTransitions)
+	// List the textures this pass touches and the view it uses each one through. Buffers are left out on purpose: D3D12 decays
+	// buffers back to COMMON at the end of every ExecuteCommandLists, and implicitly promotes them on first use, so a buffer
+	// never needs an explicit transition between passes (each pass is its own ExecuteCommandLists here)
+	uint32_t CollectTextureAccesses(DXWrapper::PassAccess* out) const;
+
+	// Transitions recorded at the start of the pass, and (last pass only) at its end to return resources to their home states
+	void SetEntryTransitions(const DXWrapper::PassTransition* transitions, uint32_t count);
+	void SetExitTransitions(const DXWrapper::PassTransition* transitions, uint32_t count);
+
 	// Generate the input layout for this pipeline - required if a v-buffer is registered for this pipeline
 	// (i.e. [RegisterVBuffer] has been called)
 	void ResolveInputLayout();
@@ -369,5 +379,12 @@ private:
 
 	// The frame (render mode) this pipeline belongs to; pipelines in the same frame share one descriptor heap + root signature
 	uint32_t frameID = 0;
+
+	// Resolved by the owning Frame, re-recorded on every bake
+	static constexpr uint32_t maxPassTransitions = XPlatConstants::maxResourcesPerPipeline;
+	DXWrapper::PassTransition entryTransitions[maxPassTransitions] = {};
+	uint32_t numEntryTransitions = 0;
+	DXWrapper::PassTransition exitTransitions[maxPassTransitions] = {};
+	uint32_t numExitTransitions = 0;
 };
 

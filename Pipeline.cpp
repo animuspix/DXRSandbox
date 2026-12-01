@@ -122,6 +122,8 @@ void Pipeline::init(bool isDynamic, uint32_t _frameID)
 	currentPipelineBundle.numRaytracingShaders = 0;
 
 	numEvents = 0;
+	numEntryTransitions = 0;
+	numExitTransitions = 0;
 
 	pipelineBaked = false;
 
@@ -562,6 +564,49 @@ void Pipeline::ResolveBindings()
 	resolvedRootSig = true;
 }
 
+uint32_t Pipeline::CollectTextureAccesses(DXWrapper::PassAccess* out) const
+{
+	PipelineObjectBundle& currBundle = pipelineData[id]; // Non-const: GPUResource::GetResrcHandle() isn't const
+	uint32_t count = 0;
+
+	for (uint32_t i = 0; i < currBundle.numTexturesRW; i++)
+	{
+		out[count++] = { currBundle.texturesRW[i].GetResrcHandle().index, ResourceViews::TEXTURE_DIRECT_WRITE };
+	}
+
+	for (uint32_t i = 0; i < currBundle.numTexturesReadOnly; i++)
+	{
+		out[count++] = { currBundle.texturesReadOnly[i].GetResrcHandle().index, ResourceViews::TEXTURE_SUPPORTS_SAMPLING };
+	}
+
+	for (uint32_t i = 0; i < currBundle.numRenderTargets; i++)
+	{
+		out[count++] = { currBundle.renderTargets[i].GetResrcHandle().index, ResourceViews::TEXTURE_RENDER_TARGET };
+	}
+
+	if (currBundle.depthStencilTexRegistered)
+	{
+		out[count++] = { currBundle.depthStencilTex.GetResrcHandle().index, ResourceViews::TEXTURE_DEPTH_STENCIL };
+	}
+
+	assert(count <= XPlatConstants::maxResourcesPerPipeline);
+	return count;
+}
+
+void Pipeline::SetEntryTransitions(const DXWrapper::PassTransition* transitions, uint32_t count)
+{
+	assert(count <= maxPassTransitions);
+	memcpy(entryTransitions, transitions, count * sizeof(DXWrapper::PassTransition));
+	numEntryTransitions = count;
+}
+
+void Pipeline::SetExitTransitions(const DXWrapper::PassTransition* transitions, uint32_t count)
+{
+	assert(count <= maxPassTransitions);
+	memcpy(exitTransitions, transitions, count * sizeof(DXWrapper::PassTransition));
+	numExitTransitions = count;
+}
+
 void Pipeline::ResolveInputLayout()
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
@@ -772,14 +817,26 @@ void Pipeline::BakeCmdList(uint32_t* rootConstants, uint32_t numConstants)
 		DXWrapper::ResetCmdList(cmdList);
 	}
 
-	// Transition barriers inserted before other render logic
-	/////////////////////////////////////////////////////////
+	// Move this pass's textures into the states it uses them in
+	DXWrapper::InsertTransitions(cmdList, entryTransitions, numEntryTransitions);
 
 	// Issue each event we've recorded to the pipeline's internal command-list
 	for (uint32_t i = 0; i < numEvents; i++)
 	{
+		// Back-to-back dispatches in one pass usually feed each other (e.g. sort/scan stages), so make each wait on the previous one's UAV writes
+		const bool dependentDispatch = (i > 0) &&
+			events[i].GetEvtType() == PipelineEvent::COMPUTE_EXEC &&
+			events[i - 1].GetEvtType() == PipelineEvent::COMPUTE_EXEC;
+		if (dependentDispatch)
+		{
+			DXWrapper::InsertUAVBarrier(cmdList);
+		}
+
 		events[i].IssueToCmdList(cmdList, rootSig, id, rootConstants, numConstants);
 	}
+
+	// Last pass in the frame: return textures to their home states, so the next frame (and any statically-baked pass) starts from a known state
+	DXWrapper::InsertTransitions(cmdList, exitTransitions, numExitTransitions);
 
 	// Close the command-list, now that we've populated it
 	DXWrapper::CloseCmdList(cmdList);

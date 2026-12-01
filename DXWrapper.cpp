@@ -44,7 +44,7 @@ enum RT_DISAMBIG_OPTIONS
 struct D3DResource
 {
 	ComPtr<ID3D12Resource> resrc = nullptr;
-	ResourceViews curr_variant = ResourceViews::CBUFFER; // BLAS and TLAS structures both carry the [RT_ACCEL_STRUCTURE] variant for compatibility with user-facing RHI code
+	ResourceViews curr_variant = ResourceViews::CBUFFER; // The view the resource was created with (its "home" view, see GetHomeView); per-pass views are tracked by Frame. BLAS and TLAS structures both carry the [RT_ACCEL_STRUCTURE] variant for compatibility with user-facing RHI code
 	RT_DISAMBIG_OPTIONS rt_settings = NOT_RT_AS; // Required to disambiguate BLAS/TLAS structure specializations for resource comparisons + safe AS updates
 
 	bool is_variant_supported[(int32_t)ResourceViews::NUM_VARIANTS] = {}; // Probably unreasonably high, but a safe upper bound + better than handing staleness if we set a lower cap and end up needing more
@@ -1044,7 +1044,7 @@ D3D12_RESOURCE_STATES decodeVariantToState(ResourceViews variant)
 	case ResourceViews::TEXTURE_DIRECT_WRITE:
 		return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	case ResourceViews::TEXTURE_SUPPORTS_SAMPLING:
-		return D3D12_RESOURCE_STATE_GENERIC_READ;
+		return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE; // Matches the state sampled textures are created in (GENERIC_READ also includes copy/index/etc. states)
 	case ResourceViews::TEXTURE_RENDER_TARGET:
 		return D3D12_RESOURCE_STATE_RENDER_TARGET;
 	case ResourceViews::TEXTURE_DEPTH_STENCIL:
@@ -1078,37 +1078,17 @@ void GenerateRenderTargetView(const ComPtr<ID3D12Resource>& resrc, uint32_t pipe
 	rtvDescriptorPtrs[offset].ptr = rtvDescriptorPtrs[offset - 1].ptr + device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 }
 
-// Thinking transition barrier isn't sufficient - views can be generated here as well, but it's awkward, and I think some values I'd need to track are being lost (such as vertex element formats)
-// Might create broader DXWrapper functions with extra parameters (enough to populate all those metadata channels I need later in the pipeline) and have them call InsertTransitionBarrier as part
-// of their logic
-// May not need that after all - vbuffer formats + depth read/write status might be the only needed data that I can't reconstruct - but should still generalize this function/interface, since it
-// definitely isn't just creating a transition barrier at this point ^_^'
-// Also, should replicate transition black/whitelists from GPUResource here - can rely on them to simplify my design, but the choices look weird without that context
-void DXWrapper::InsertTransition(ResourceViews beforeVariant, ResourceViews afterVariant, uint64_t resrcNdx, uint8_t pipelineID)
+// Create views for resources shared into a pipeline under a new view, where those views are bound on the output merger
+// rather than through the bindless heap (render targets, depth-stencils).
+// This used to record the transition barrier too, but at registration time, into whatever the pipeline's command list held then;
+// dynamic pipelines lost it on their first re-bake, and nothing transitioned the resource back for the next frame.
+// Barriers are now resolved per-pass (Frame::ResolvePassTransitions) and re-recorded on every bake.
+void DXWrapper::PrepareSharedView(ResourceViews afterVariant, uint64_t resrcNdx, uint8_t pipelineID)
 {
-	auto cmdList = cmdLists[pipelineID].Get();
-
-	D3D12_RESOURCE_BARRIER barrier;
-	barrier.Transition.pResource = resources[resrcNdx].resrc.Get();
-	barrier.Transition.StateBefore = decodeVariantToState(beforeVariant);
-	barrier.Transition.StateAfter = decodeVariantToState(afterVariant);
-	barrier.Transition.Subresource = 0;
-	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-
-	// Generate views for resources that won't receive them in [ResolveRootSignature]
 	if (afterVariant == ResourceViews::TEXTURE_RENDER_TARGET)
 	{
 		// Prone to creating many more views than we need...probably bad
 		GenerateRenderTargetView(resources[resrcNdx].resrc.Get(), pipelineID, textureFmts[resrcNdx]);
-	}
-	else if (afterVariant == ResourceViews::TEXTURE_DIRECT_WRITE)
-	{
-		// No explicit descriptor settings here, I think...
-	}
-	else if (afterVariant == ResourceViews::TEXTURE_SUPPORTS_SAMPLING)
-	{
-		// No explicit descriptor settings here, I think...
 	}
 	else if (afterVariant == ResourceViews::TEXTURE_DEPTH_STENCIL)
 	{
@@ -1127,11 +1107,54 @@ void DXWrapper::InsertTransition(ResourceViews beforeVariant, ResourceViews afte
 			device->CreateDepthStencilView(resources[resrcNdx].resrc.Get(), &dsvDesc, dsvDescriptorPtrs[pipelineID]);
 		}
 	}
+	// UAV/SRV views come from the frame's bindless heap (ResolveDescriptors), so nothing to do for other variants
 
-	resources[resrcNdx].curr_variant = afterVariant;
+	// [curr_variant] deliberately stays as the creation ("home") view; see GetHomeView
 	resources[resrcNdx].is_variant_supported[static_cast<uint32_t>(afterVariant)] = true;
+}
 
-	cmdList->ResourceBarrier(1, &barrier);
+ResourceViews DXWrapper::GetHomeView(uint64_t resrcNdx)
+{
+	return resources[resrcNdx].curr_variant;
+}
+
+bool DXWrapper::ViewsShareState(ResourceViews a, ResourceViews b)
+{
+	return decodeVariantToState(a) == decodeVariantToState(b);
+}
+
+void DXWrapper::InsertTransitions(DataHandle<D3D_CMD_LIST> cmds, const PassTransition* transitions, uint32_t numTransitions)
+{
+	if (numTransitions == 0)
+	{
+		return;
+	}
+
+	constexpr uint32_t maxBatch = XPlatConstants::maxResourcesPerPipeline;
+	assert(numTransitions <= maxBatch);
+
+	D3D12_RESOURCE_BARRIER barriers[maxBatch] = {};
+	for (uint32_t i = 0; i < numTransitions; i++)
+	{
+		const PassTransition& t = transitions[i];
+		barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		barriers[i].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+		barriers[i].Transition.pResource = resources[t.resrcNdx].resrc.Get();
+		barriers[i].Transition.StateBefore = decodeVariantToState(t.before);
+		barriers[i].Transition.StateAfter = decodeVariantToState(t.after);
+		barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	}
+
+	cmdLists[cmds.index]->ResourceBarrier(numTransitions, barriers);
+}
+
+void DXWrapper::InsertUAVBarrier(DataHandle<D3D_CMD_LIST> cmds)
+{
+	D3D12_RESOURCE_BARRIER barrier = {};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+	barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+	barrier.UAV.pResource = nullptr; // Null = wait on every outstanding UAV write; precise enough for DXRSandbox
+	cmdLists[cmds.index]->ResourceBarrier(1, &barrier);
 }
 
 // Debug names per resource, kept CPU-side so ReadbackBuffer can find buffers by name

@@ -240,7 +240,7 @@ private:
 	{
 		void operator()(ResourceViews beforeVariant, ResourceViews afterVariant, DXWrapper::DataHandle<d3dClassicResrcFinder()> resrc, uint8_t pipelineID)
 		{
-			DXWrapper::InsertTransition(beforeVariant, afterVariant, resrc, pipelineID);
+			DXWrapper::PrepareSharedView(afterVariant, resrc, pipelineID); // Barriers come later, from Frame::ResolvePassTransitions
 		}
 	};
 
@@ -321,8 +321,8 @@ public:
 		// Everything will be defined already, so initialization is fast & easy
 		memcpy(this, _src, sizeof(GPUResource<srcVariant>)); // Incredibly sketchy, but effectively subverts access restrictions ^_^'
 
-		// Insert a (validated) transition from the previous state/variant to the current state/variant on the API's background command-list
-		// (only if not transitioning from an accel structure + not reusing a resource with the same variant)
+		// Validate the change of view and prepare any views it needs (only if not an accel structure + not reusing a resource with the same variant).
+		// The barriers themselves are resolved per-pass once the whole frame is known (Frame::ResolvePassTransitions)
 		if constexpr (variant != ResourceViews::RT_ACCEL_STRUCTURE && (variant != srcVariant))
 		{
 			TransitionValidator::validate(srcVariant, variant, _src->GetGPUAccessSettings());

@@ -134,16 +134,47 @@ public:
 	static BindingMetadata ResolveDescriptors(ResourceBindList bindings, uint32_t frameID);
 	static DataHandle<D3D_RASTER_INPUT_LAYOUT> ResolveInputLayout(StandardResrcFmts* elementFormats, VertexEltSemantics* semantics, uint32_t numEltsPerVert);
 
+	// Pass state tracking
+	// Each Pipeline is one pass; Frame walks its passes in order at Finalize() and works out which texture transitions each one needs
+	// (see Frame::ResolvePassTransitions). Those are stored on the pipeline and re-recorded every time it's baked, so static
+	// command-lists stay valid frame after frame
+	struct PassAccess
+	{
+		uint64_t resrcNdx;
+		ResourceViews view;
+	};
+
+	struct PassTransition
+	{
+		uint64_t resrcNdx;
+		ResourceViews before;
+		ResourceViews after;
+	};
+
+	// The view a resource was created with; every frame starts and ends with each resource in this view's state
+	static ResourceViews GetHomeView(uint64_t resrcNdx);
+
+	// Whether two views put a resource in the same D3D12 state (e.g. TEXTURE_DIRECT_WRITE and STRUCTBUFFER_RW are both UAV), so no transition is needed
+	static bool ViewsShareState(ResourceViews a, ResourceViews b);
+
+	// Record a batch of transition barriers
+	static void InsertTransitions(DataHandle<D3D_CMD_LIST> cmds, const PassTransition* transitions, uint32_t numTransitions);
+
+	// Record a UAV barrier covering every UAV (used between dependent dispatches inside one pass)
+	static void InsertUAVBarrier(DataHandle<D3D_CMD_LIST> cmds);
+
 private:
-	static void InsertTransition(ResourceViews beforeVariant, ResourceViews afterVariant, uint64_t resrcNdx, uint8_t pipelineID);
+	static void PrepareSharedView(ResourceViews afterVariant, uint64_t resrcNdx, uint8_t pipelineID);
 	static void NameResourceInternal(uint64_t resrcID, LPCWSTR name);
 	static void UpdateCBufferData(DataHandle<D3D_CBUFFER> handle, CPUMemory::ByteSpan data);
 
 public:
+	// Create any output-merger views (RTV/DSV) a resource needs when it's shared into [pipelineID] under a new view.
+	// No barrier is recorded here; transitions are resolved per-pass by Frame::ResolvePassTransitions
 	template<D3D_OBJ_FMT handleFmt>
-	static void InsertTransition(ResourceViews beforeVariant, ResourceViews afterVariant, DXWrapper::DataHandle<handleFmt> resrc, uint8_t pipelineID)
+	static void PrepareSharedView(ResourceViews afterVariant, DXWrapper::DataHandle<handleFmt> resrc, uint8_t pipelineID)
 	{
-		InsertTransition(beforeVariant, afterVariant, resrc.index, pipelineID);
+		PrepareSharedView(afterVariant, resrc.index, pipelineID);
 	}
 
 	template<D3D_OBJ_FMT fmt>

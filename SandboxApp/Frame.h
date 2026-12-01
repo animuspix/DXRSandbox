@@ -534,6 +534,9 @@ public:
 			stageBindHandleWalker += stageHandleCounts[stage];
 		}
 
+		// Work out the texture transitions each pass needs, now that every pass's bindings are known
+		ResolvePassTransitions();
+
 		finalized = true;
 
 		CPUMemory::Free(persistentBindingHandles);
@@ -541,6 +544,89 @@ public:
 		CPUMemory::Free(pipelineHandleStream);
 		CPUMemory::Free(variantStream);
 		CPUMemory::Free(idStream);
+	}
+
+	// Walk the passes in submission order, tracking each texture's view. Whenever a pass needs a texture in a different
+	// state than the previous pass left it in, that pass gets an entry transition. After the last pass, every texture is
+	// returned to its home (creation) state, so each frame starts from the same states and baked command-lists can be replayed.
+	// Buffers are skipped; see Pipeline::CollectTextureAccesses
+	void ResolvePassTransitions()
+	{
+		struct TrackedTexture
+		{
+			uint64_t resrcNdx;
+			ResourceViews home;
+			ResourceViews current;
+		};
+
+		constexpr uint32_t maxTracked = XPlatConstants::maxResourcesPerPipeline * numStages;
+		TrackedTexture tracked[maxTracked] = {};
+		uint32_t numTracked = 0;
+
+		for (uint32_t stage = 0; stage < numStages; stage++)
+		{
+			DXWrapper::PassAccess accesses[XPlatConstants::maxResourcesPerPipeline] = {};
+			const uint32_t numAccesses = pipes[stage].CollectTextureAccesses(accesses);
+
+			DXWrapper::PassTransition entry[XPlatConstants::maxResourcesPerPipeline] = {};
+			uint32_t numEntry = 0;
+
+			for (uint32_t i = 0; i < numAccesses; i++)
+			{
+				const DXWrapper::PassAccess& access = accesses[i];
+
+				// Find (or start tracking) this texture
+				TrackedTexture* tex = nullptr;
+				for (uint32_t j = 0; j < numTracked; j++)
+				{
+					if (tracked[j].resrcNdx == access.resrcNdx)
+					{
+						tex = &tracked[j];
+						break;
+					}
+				}
+
+				if (tex == nullptr)
+				{
+					assert(numTracked < maxTracked);
+					const ResourceViews home = DXWrapper::GetHomeView(access.resrcNdx);
+					tracked[numTracked] = { access.resrcNdx, home, home };
+					tex = &tracked[numTracked];
+					numTracked++;
+				}
+
+				if (!DXWrapper::ViewsShareState(tex->current, access.view))
+				{
+					// One pass can't use the same texture in two different states (e.g. sample and write it); there's no barrier point inside a pass for that
+					for (uint32_t j = 0; j < numEntry; j++)
+					{
+						assert(entry[j].resrcNdx != access.resrcNdx && "A pass uses the same texture through two views with different states");
+					}
+
+					entry[numEntry] = { access.resrcNdx, tex->current, access.view };
+					numEntry++;
+				}
+
+				tex->current = access.view;
+			}
+
+			pipes[stage].SetEntryTransitions(entry, numEntry);
+		}
+
+		// Return everything to its home state at the end of the last pass
+		DXWrapper::PassTransition exit[XPlatConstants::maxResourcesPerPipeline] = {};
+		uint32_t numExit = 0;
+		for (uint32_t i = 0; i < numTracked; i++)
+		{
+			if (!DXWrapper::ViewsShareState(tracked[i].current, tracked[i].home))
+			{
+				assert(numExit < XPlatConstants::maxResourcesPerPipeline);
+				exit[numExit] = { tracked[i].resrcNdx, tracked[i].current, tracked[i].home };
+				numExit++;
+			}
+		}
+
+		pipes[numStages - 1].SetExitTransitions(exit, numExit);
 	}
 
 	template<ResourceViews variant>
