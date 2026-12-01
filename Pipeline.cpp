@@ -56,7 +56,7 @@ public:
 	bool depthStencilTexRegistered = false;
 
 	// Required because render-targets (& depth-stencils + vertex buffers + index buffers) are bound on the input-assembler, not the root-signature,
-	// so there's no easy way to cache their descriptors while also generating them just-in-time (like we do in ResolveRootSignature for generic resourc descriptors)
+	// so there's no easy way to cache their descriptors while also generating them just-in-time (like we do in DXWrapper::ResolveDescriptors for generic resource descriptors)
 	// No need to provide a public/surface interface creating these - we already have registry functions, we just need to hook those up generating the views behind
 	// the scenes
 	DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> renderTargetViews[XPlatConstants::maxNumRenderTargetsPerPipeline()];
@@ -80,10 +80,11 @@ public:
 
 CPUMemory::ArrayAllocHandle<PipelineObjectBundle> pipelineData;
 
-void Pipeline::init(bool isDynamic)
+void Pipeline::init(bool isDynamic, uint32_t _frameID)
 {
 	id = idGenerator;
 	idGenerator++;
+	frameID = _frameID;
 
 	// Allocate pipeline data just once, on setting up the first pipeline
 	if (id == 0)
@@ -511,14 +512,14 @@ void Pipeline::ResolveBindings()
 	bindList.staticSamplersEnabled[0] = pointSamplerEnabled;
 	bindList.staticSamplersEnabled[1] = linearSamplerEnabled;
 
-	// Generate root signature, update root signature status, return ^_^
-	DXWrapper::BindingMetadata metadata = DXWrapper::ResolveRootSignature(bindList, currBundle.vbufferRegistered, id);
+	// Generate (or reuse) descriptors in the frame's bindless heap, pick up the frame's root signature
+	DXWrapper::BindingMetadata metadata = DXWrapper::ResolveDescriptors(bindList, frameID);
 
 	for (uint32_t i = 0; i < metadata.numResources; i++)
 	{
 		if (metadata.orderedUntypedResourceHandles[i] == currBundle.cbuffer.GetResrcHandle().index)
 		{
-			currBundle.cbufferBindingIndex = i;
+			currBundle.cbufferBindingIndex = metadata.descriptorIndices[i];
 		}
 
 		for (uint32_t j = 0; j < currBundle.numStructBuffers; j++)
@@ -526,7 +527,7 @@ void Pipeline::ResolveBindings()
 			const uint64_t currStructBuffer = currBundle.structbuffers[j].GetResrcHandle().index;
 			if (metadata.orderedUntypedResourceHandles[i] == currStructBuffer)
 			{
-				currBundle.structbufferBindingIndices[j] = i;
+				currBundle.structbufferBindingIndices[j] = metadata.descriptorIndices[i];
 			}
 		}
 
@@ -535,7 +536,7 @@ void Pipeline::ResolveBindings()
 			const uint64_t currReadOnlyTexture = currBundle.texturesReadOnly[j].GetResrcHandle().index;
 			if (metadata.orderedUntypedResourceHandles[i] == currReadOnlyTexture)
 			{
-				currBundle.readOnlyTextureBindingIndices[j] = i;
+				currBundle.readOnlyTextureBindingIndices[j] = metadata.descriptorIndices[i];
 			}
 		}
 
@@ -544,15 +545,15 @@ void Pipeline::ResolveBindings()
 			const uint64_t currTextureRW = currBundle.texturesRW[j].GetResrcHandle().index;
 			if (metadata.orderedUntypedResourceHandles[i] == currTextureRW)
 			{
-				currBundle.rwTextureBindingIndices[j] = i;
+				currBundle.rwTextureBindingIndices[j] = metadata.descriptorIndices[i];
 			}
 		}
 
 		if (currBundle.asRegistered)
 		{
-			if (metadata.orderedUntypedResourceHandles[i] = currBundle.pipelineAS.GetResrcHandle().second.index)
+			if (metadata.orderedUntypedResourceHandles[i] == currBundle.pipelineAS.GetResrcHandle().second.index)
 			{
-				currBundle.asBindingIndex = i;
+				currBundle.asBindingIndex = metadata.descriptorIndices[i];
 			}
 		}
 	}

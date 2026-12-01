@@ -77,9 +77,41 @@ struct VertEltFormats
 VertEltFormats vbufferEltFmtsPerVert[maxResources];
 uint32_t vbufferEltCountsPerVert[maxResources];
 
-// Root signatures
-ComPtr<ID3D12RootSignature> rootSigs[XPlatConstants::maxNumPipelines];
-uint32_t numRootSigs = 0;
+// Bindless descriptor domains
+// One shader-visible CBV/SRV/UAV heap + one root signature per Frame (render mode). Every pipeline in a frame shares them,
+// so a resource shared across stages gets exactly one descriptor per view, and its index is the same in every stage.
+// Frames stay independent of each other (as if they came from separate SandboxApp builds) because they never share a domain.
+// The root signature is the same for every frame (root constants in b0, static point/linear samplers in s0/s1,
+// heap directly indexed) - it's per-frame only so frames don't reach into each other's state.
+enum class BINDLESS_VIEW_KIND : uint8_t
+{
+	CBV,
+	SRV,
+	UAV
+};
+
+struct FrameDescriptorDomain
+{
+	ComPtr<ID3D12DescriptorHeap> heap;
+	ComPtr<ID3D12RootSignature> rootSig;
+
+	// Which (resource, view) each descriptor slot holds, for de-duplicating views across stages
+	struct Slot
+	{
+		uint64_t resrcNdx;
+		BINDLESS_VIEW_KIND kind;
+	};
+	Slot slots[maxResources];
+	uint32_t numDescriptors = 0;
+
+	void Reset()
+	{
+		heap.Reset();
+		rootSig.Reset();
+		numDescriptors = 0;
+	}
+};
+FrameDescriptorDomain frameDescriptorDomains[XPlatConstants::maxNumFrames];
 
 // Pipeline-state-objects
 /////////////////////////
@@ -160,32 +192,25 @@ bool cmdListsOpen[XPlatConstants::maxNumPipelines];
 uint32_t numCmdLists = 0;
 
 // Descriptor heaps
+// CPU-only RTV/DSV heaps stay per-pipeline (they're bound on the output merger, never indexed from shaders);
+// shader-visible CBV/SRV/UAV descriptors live in the per-frame domains above
 struct PipelineDescriptorHeaps
 {
-	ComPtr<ID3D12DescriptorHeap> genericResrcViews;
-	ComPtr<ID3D12DescriptorHeap> samplerViews;
 	ComPtr<ID3D12DescriptorHeap> renderTargetViews;
 	ComPtr<ID3D12DescriptorHeap> depthStencilViews;
 
 	void Reset()
 	{
-		genericResrcViews.Reset();
-		samplerViews.Reset();
 		renderTargetViews.Reset();
 		depthStencilViews.Reset();
 	}
 };
 PipelineDescriptorHeaps descriptorHeaps[XPlatConstants::maxNumPipelines];
 
-D3D12_CPU_DESCRIPTOR_HANDLE cbv_uav_srvDescriptorPtrs[maxResources] = {};
-D3D12_CPU_DESCRIPTOR_HANDLE samplerDescriptorPtrs[maxResources] = {};
 D3D12_CPU_DESCRIPTOR_HANDLE rtvDescriptorPtrs[XPlatConstants::maxNumRenderTargetsPerPipeline() * XPlatConstants::maxNumPipelines] = {};
 D3D12_CPU_DESCRIPTOR_HANDLE dsvDescriptorPtrs[XPlatConstants::maxNumPipelines] = {};
 
-uint32_t numSamplerDescriptors[XPlatConstants::maxNumPipelines] = {};
 uint32_t numRTV_Descriptors[XPlatConstants::maxNumPipelines] = {};
-
-constexpr uint32_t maxDescriptorsPerHeap = maxResources;
 
 // Resource-specific descriptor accessors
 // Required because these are bound on the input-assembler instead of through regular shader root descriptors, so we can't JIT
@@ -435,17 +460,8 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 	// Lots of duplicate code here - good case for a helper function
 	for (uint32_t i = 0; i < XPlatConstants::maxNumPipelines; i++)
 	{
+		// CBV/SRV/UAV heaps are per-frame now (see FrameDescriptorDomain); samplers are all static
 		D3D12_DESCRIPTOR_HEAP_DESC descHeapDesc[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES] = {};
-		descHeapDesc[0].Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-		descHeapDesc[0].NumDescriptors = XPlatConstants::maxResourcesPerPipeline;
-		descHeapDesc[0].Flags = D3D12_DESCRIPTOR_HEAP_FLAGS::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-		descHeapDesc[0].NodeMask = 0; // No plans for multi-adapter support ^_^'
-
-		descHeapDesc[1].Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-		descHeapDesc[1].NumDescriptors = XPlatConstants::maxResourcesPerPipeline;
-		descHeapDesc[1].Flags = D3D12_DESCRIPTOR_HEAP_FLAGS::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-		descHeapDesc[1].NodeMask = 0; // No plans for multi-adapter support ^_^'
-
 		descHeapDesc[2].Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
 		descHeapDesc[2].NumDescriptors = XPlatConstants::maxResourcesPerPipeline;
 		descHeapDesc[2].Flags = D3D12_DESCRIPTOR_HEAP_FLAGS::D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
@@ -455,12 +471,6 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 		descHeapDesc[3].NumDescriptors = XPlatConstants::maxResourcesPerPipeline;
 		descHeapDesc[3].Flags = D3D12_DESCRIPTOR_HEAP_FLAGS::D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 		descHeapDesc[3].NodeMask = 0; // No plans for multi-adapter support ^_^'
-
-		device->CreateDescriptorHeap(&descHeapDesc[0], IID_PPV_ARGS(&descriptorHeaps[i].genericResrcViews));
-		cbv_uav_srvDescriptorPtrs[i * XPlatConstants::maxResourcesPerPipeline] = descriptorHeaps[i].genericResrcViews->GetCPUDescriptorHandleForHeapStart();
-
-		device->CreateDescriptorHeap(&descHeapDesc[1], IID_PPV_ARGS(&descriptorHeaps[i].samplerViews));
-		samplerDescriptorPtrs[i * XPlatConstants::maxResourcesPerPipeline] = descriptorHeaps[i].samplerViews->GetCPUDescriptorHandleForHeapStart();
 
 		device->CreateDescriptorHeap(&descHeapDesc[2], IID_PPV_ARGS(&descriptorHeaps[i].renderTargetViews));
 		rtvDescriptorPtrs[i * XPlatConstants::maxNumRenderTargetsPerPipeline()] = descriptorHeaps[i].renderTargetViews->GetCPUDescriptorHandleForHeapStart();
@@ -525,14 +535,14 @@ void DXWrapper::Deinit()
 	{
 		for (uint32_t j = 0; j < numResources[i]; j++)
 		{
-			resources[i * XPlatConstants::maxResourcesPerPipeline].resrc.Reset();
+			resources[(i * XPlatConstants::maxResourcesPerPipeline) + j].resrc.Reset();
 		}
 	}
 
-	// Release root signatures
-	for (uint32_t i = 0; i < numRootSigs; i++)
+	// Release per-frame descriptor heaps + root signatures
+	for (uint32_t i = 0; i < XPlatConstants::maxNumFrames; i++)
 	{
-		rootSigs[i].Reset();
+		frameDescriptorDomains[i].Reset();
 	}
 
 	// Release PSOs for each "pipeline"
@@ -741,180 +751,198 @@ DXGI_FORMAT DecodeSandboxIBufferFormats(StandardIBufferFmts fmt)
 	};
 }
 
+// Create the descriptor heap + root signature for a frame, the first time one of its pipelines resolves bindings
 // See: https://docs.microsoft.com/en-us/windows/win32/direct3d12/creating-a-root-signature
 // ("code for defining a version 1.1 root signature")
-DXWrapper::BindingMetadata DXWrapper::ResolveRootSignature(ResourceBindList bindList, bool mayUseGraphics, uint32_t pipelineID)
+static void InitFrameDescriptorDomain(FrameDescriptorDomain& domain)
 {
-	// Prepare descriptor handles/pointers
-	const uint64_t descriptorHandleIncrement = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	const uint32_t descriptorHeapPtrListStart = (pipelineID * XPlatConstants::maxResourcesPerPipeline);
-	uint32_t descriptorHeapPtrsFront = descriptorHeapPtrListStart;
+	// Heap
+	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
+	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	heapDesc.NumDescriptors = maxResources; // Generous; every resource in the RHI could have a view in one frame
+	heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+	heapDesc.NodeMask = 0; // No plans for multi-adapter support ^_^'
+	HRESULT hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&domain.heap));
+	assert(SUCCEEDED(hr));
+	domain.numDescriptors = 0;
 
-	uint32_t numResourcesBinding = 0;
-	if (bindList.cbufferEnabled)
+	// Root signature: just root constants (descriptor indices + small per-dispatch values) in b0, and the static samplers in s0/s1.
+	// Everything else is reached through ResourceDescriptorHeap[] in shaders, so there are no tables to manage
+	D3D12_ROOT_PARAMETER1 rootParams[1] = {};
+	rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	rootParams[0].Constants.Num32BitValues = XPlatConstants::maxNumRootConstants;
+	rootParams[0].Constants.RegisterSpace = 0;
+	rootParams[0].Constants.ShaderRegister = 0;
+	rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+	D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootSigDesc = {};
+	rootSigDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+	rootSigDesc.Desc_1_1.NumParameters = 1;
+	rootSigDesc.Desc_1_1.pParameters = rootParams;
+	rootSigDesc.Desc_1_1.NumStaticSamplers = 2; // Unused static samplers cost nothing, so always declare both
+	rootSigDesc.Desc_1_1.pStaticSamplers = staticSamplers;
+	rootSigDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+		D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT; // Shared by compute + raster pipelines in the frame
+
+	ComPtr<ID3DBlob> serializedRootSig;
+	ComPtr<ID3DBlob> errBlob;
+	hr = D3D12SerializeVersionedRootSignature(&rootSigDesc, &serializedRootSig, &errBlob);
+	if (!SUCCEEDED(hr))
 	{
-		numResourcesBinding++;
+		OutputDebugStringA((const char*)errBlob->GetBufferPointer());
+		assert(false);
 	}
 
-	if (bindList.tlasEnabled)
+	hr = device->CreateRootSignature(0, serializedRootSig->GetBufferPointer(), serializedRootSig->GetBufferSize(), IID_PPV_ARGS(&domain.rootSig));
+	assert(SUCCEEDED(hr));
+}
+
+// Find the frame's descriptor for (resource, view), or reserve a new slot for it.
+// Returns the slot index (what shaders pass to ResourceDescriptorHeap[]); [needsView] is set when the caller must create the view
+static uint32_t AcquireDescriptorSlot(FrameDescriptorDomain& domain, uint64_t resrcNdx, BINDLESS_VIEW_KIND kind, bool& needsView)
+{
+	for (uint32_t i = 0; i < domain.numDescriptors; i++)
 	{
-		numResourcesBinding++;
+		if (domain.slots[i].resrcNdx == resrcNdx && domain.slots[i].kind == kind)
+		{
+			needsView = false;
+			return i;
+		}
 	}
 
-	numResourcesBinding += bindList.numReadOnlyTextures;
-	numResourcesBinding += bindList.numStructbuffers;
-	numResourcesBinding += bindList.numRWTextures;
+	assert(domain.numDescriptors < maxResources);
+	const uint32_t slot = domain.numDescriptors;
+	domain.slots[slot] = { resrcNdx, kind };
+	domain.numDescriptors++;
+	needsView = true;
+	return slot;
+}
 
-	// Iterate handles before generating descriptors/views
-	for (uint64_t i = 1; i < numResourcesBinding; i++)
+static D3D12_CPU_DESCRIPTOR_HANDLE DescriptorSlotCPUHandle(const FrameDescriptorDomain& domain, uint32_t slot)
+{
+	D3D12_CPU_DESCRIPTOR_HANDLE h = domain.heap->GetCPUDescriptorHandleForHeapStart();
+	h.ptr += (SIZE_T)slot * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	return h;
+}
+
+DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindList, uint32_t frameID)
+{
+	assert(frameID < XPlatConstants::maxNumFrames);
+	FrameDescriptorDomain& domain = frameDescriptorDomains[frameID];
+	if (domain.heap == nullptr)
 	{
-		cbv_uav_srvDescriptorPtrs[descriptorHeapPtrListStart + i].ptr = cbv_uav_srvDescriptorPtrs[descriptorHeapPtrListStart].ptr + (i * descriptorHandleIncrement);
+		InitFrameDescriptorDomain(domain);
 	}
 
-	// Generate descriptors
-	///////////////////////
-
-	// Quite a bit of work here is basically wasted under bindless (no need for root descriptor tables), uncertain whether to throw it out
-	// probably will - just another thing to keep in mind for this project @.@, + have to remember not to make the backend/engine code *too* opinionated
-	// (i.e. don't mix app/core logic)
-
-	// Binding metadata
-	// Needed for exporting binding IDs back to pipelines
+	// Binding metadata, exported back to the pipeline so it can hand descriptor indices to shaders
 	BindingMetadata metadata = {};
+	auto record = [&metadata](uint64_t resrcNdx, uint32_t slot)
+	{
+		metadata.orderedUntypedResourceHandles[metadata.numResources] = resrcNdx;
+		metadata.descriptorIndices[metadata.numResources] = slot;
+		metadata.numResources++;
+	};
 
-	// Generate cbuffer descriptors
+	bool needsView = false;
 
+	// Constant buffer (one per frame, shared by every stage, so it ends up with one descriptor)
 	if (bindList.cbufferEnabled)
 	{
-		// Generate descriptor for the current cbuffer (just one cbuffer/pipeline)
-		D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
-		cbvDesc.BufferLocation = GetGPUAddress(bindList.cbuffer);
-		cbvDesc.SizeInBytes = GetCBufferStride(bindList.cbuffer);
-		device->CreateConstantBufferView(&cbvDesc, cbv_uav_srvDescriptorPtrs[descriptorHeapPtrsFront]);
-
-		metadata.orderedUntypedResourceHandles[metadata.numResources] = bindList.cbuffer.index;
-		metadata.numResources++;
-
-		descriptorHeapPtrsFront++;
+		const uint64_t ndx = bindList.cbuffer.index;
+		const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::CBV, needsView);
+		if (needsView)
+		{
+			D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
+			cbvDesc.BufferLocation = GetGPUAddress(bindList.cbuffer);
+			cbvDesc.SizeInBytes = GetCBufferStride(bindList.cbuffer);
+			device->CreateConstantBufferView(&cbvDesc, DescriptorSlotCPUHandle(domain, slot));
+		}
+		record(ndx, slot);
 	}
 
-	// Generate strictbuffer & texture descriptors, in the requested order
+	// Structbuffers & textures, in registration order
 	uint32_t rwTextureCounter = 0;
 	uint32_t structBufferCounter = 0;
 	uint32_t readOnlyTextureCounter = 0;
 	for (uint32_t dynamicResourceCounter = 0; dynamicResourceCounter < (bindList.numReadOnlyTextures + bindList.numRWTextures + bindList.numStructbuffers); dynamicResourceCounter++)
 	{
-		if (bindList.dynamicResourceBindingOrder[dynamicResourceCounter] == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_RW)
+		const ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS binding = bindList.dynamicResourceBindingOrder[dynamicResourceCounter];
+		if (binding == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_RW)
 		{
-			D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-			uavDesc.Format = textureFmts[bindList.rwTextures[rwTextureCounter].index];
-			uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; // All textures are currently 2D, though that might change in the future
-			uavDesc.Texture2D.MipSlice = 0;
-			uavDesc.Texture2D.PlaneSlice = 0;
-			device->CreateUnorderedAccessView(resources[bindList.rwTextures[rwTextureCounter].index].resrc.Get(), nullptr, &uavDesc, cbv_uav_srvDescriptorPtrs[descriptorHeapPtrsFront]);
-
-			metadata.orderedUntypedResourceHandles[metadata.numResources] = bindList.rwTextures[rwTextureCounter].index;
-			metadata.numResources++;
-
-			descriptorHeapPtrsFront++;
+			const uint64_t ndx = bindList.rwTextures[rwTextureCounter].index;
+			const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::UAV, needsView);
+			if (needsView)
+			{
+				D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+				uavDesc.Format = textureFmts[ndx];
+				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; // All textures are currently 2D, though that might change in the future
+				uavDesc.Texture2D.MipSlice = 0;
+				uavDesc.Texture2D.PlaneSlice = 0;
+				device->CreateUnorderedAccessView(resources[ndx].resrc.Get(), nullptr, &uavDesc, DescriptorSlotCPUHandle(domain, slot));
+			}
+			record(ndx, slot);
 			rwTextureCounter++;
 		}
-
-		if (bindList.dynamicResourceBindingOrder[dynamicResourceCounter] == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::STRUCTBUFFER)
+		else if (binding == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::STRUCTBUFFER)
 		{
-			D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-			uavDesc.Format = DXGI_FORMAT_UNKNOWN;
-			uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-			uavDesc.Buffer.FirstElement = 0;
-			uavDesc.Buffer.NumElements = structBufferData[bindList.structbuffers[structBufferCounter].index].eltCount;
-			uavDesc.Buffer.StructureByteStride = structBufferData[bindList.structbuffers[structBufferCounter].index].stride;
-			uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE; // No bytebuffers in DXRSandbox yet
-			uavDesc.Buffer.CounterOffsetInBytes = 0; // For now - make adjustable if/when we ever add support for counter resources
-
-			metadata.orderedUntypedResourceHandles[metadata.numResources] = bindList.structbuffers[structBufferCounter].index;
-			metadata.numResources++;
-
-			device->CreateUnorderedAccessView(resources[bindList.structbuffers[structBufferCounter].index].resrc.Get(), /* No support for append/consume buffers in DXRSandbox atm */ nullptr, &uavDesc, cbv_uav_srvDescriptorPtrs[descriptorHeapPtrsFront]);
-			descriptorHeapPtrsFront++;
+			const uint64_t ndx = bindList.structbuffers[structBufferCounter].index;
+			const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::UAV, needsView);
+			if (needsView)
+			{
+				D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+				uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+				uavDesc.Buffer.FirstElement = 0;
+				uavDesc.Buffer.NumElements = structBufferData[ndx].eltCount;
+				uavDesc.Buffer.StructureByteStride = structBufferData[ndx].stride;
+				uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE; // No bytebuffers in DXRSandbox yet
+				uavDesc.Buffer.CounterOffsetInBytes = 0; // No counter resources (append/consume buffers) in DXRSandbox atm
+				device->CreateUnorderedAccessView(resources[ndx].resrc.Get(), nullptr, &uavDesc, DescriptorSlotCPUHandle(domain, slot));
+			}
+			record(ndx, slot);
 			structBufferCounter++;
 		}
-
-		if (bindList.dynamicResourceBindingOrder[dynamicResourceCounter] == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_SAMPLED)
+		else if (binding == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_SAMPLED)
 		{
-			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
-			srvDesc.Format = textureFmts[bindList.readOnlyTextures[readOnlyTextureCounter].index];
-			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; // All textures are currently 2D, though that might change in the future
-			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			srvDesc.Texture2D.MipLevels = 1;//RaytracingAccelerationStructure.Location = GetAccelStructureGPUAddress(bindList.accelStructures[i]);
-			srvDesc.Texture2D.MostDetailedMip = 0;
-			srvDesc.Texture2D.PlaneSlice = 0;
-			srvDesc.Texture2D.ResourceMinLODClamp = 0;
-			device->CreateShaderResourceView(resources[bindList.readOnlyTextures[readOnlyTextureCounter].index].resrc.Get(), &srvDesc, cbv_uav_srvDescriptorPtrs[descriptorHeapPtrsFront]);
-
-			metadata.orderedUntypedResourceHandles[metadata.numResources] = bindList.readOnlyTextures[readOnlyTextureCounter].index;
-			metadata.numResources++;
-			descriptorHeapPtrsFront++;
+			const uint64_t ndx = bindList.readOnlyTextures[readOnlyTextureCounter].index;
+			const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::SRV, needsView);
+			if (needsView)
+			{
+				D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+				srvDesc.Format = textureFmts[ndx];
+				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; // All textures are currently 2D, though that might change in the future
+				srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				srvDesc.Texture2D.MipLevels = 1;
+				srvDesc.Texture2D.MostDetailedMip = 0;
+				srvDesc.Texture2D.PlaneSlice = 0;
+				srvDesc.Texture2D.ResourceMinLODClamp = 0;
+				device->CreateShaderResourceView(resources[ndx].resrc.Get(), &srvDesc, DescriptorSlotCPUHandle(domain, slot));
+			}
+			record(ndx, slot);
 			readOnlyTextureCounter++;
 		}
 	}
 
-	// Generate descriptors for acceleration structure sub-resources
-	////////////////////////////////////////////////////////////////
-
+	// Top-level acceleration structure
 	if (bindList.tlasEnabled)
 	{
-		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
-		srvDesc.Format = DXGI_FORMAT_UNKNOWN;
-		srvDesc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
-		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-		srvDesc.RaytracingAccelerationStructure.Location = GetGPUAddress<D3D_ACCELSTRUCT_TLAS>(bindList.topLevelAS);
-
-		device->CreateShaderResourceView(resources[bindList.topLevelAS.index].resrc.Get(), &srvDesc, cbv_uav_srvDescriptorPtrs[descriptorHeapPtrsFront]);
-
-		metadata.orderedUntypedResourceHandles[metadata.numResources] = bindList.topLevelAS.index;
-		metadata.numResources++;
-
-		descriptorHeapPtrsFront++;
+		const uint64_t ndx = bindList.topLevelAS.index;
+		const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::SRV, needsView);
+		if (needsView)
+		{
+			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+			srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			srvDesc.RaytracingAccelerationStructure.Location = GetGPUAddress<D3D_ACCELSTRUCT_TLAS>(bindList.topLevelAS);
+			device->CreateShaderResourceView(nullptr, &srvDesc, DescriptorSlotCPUHandle(domain, slot)); // AS SRVs take their address from the desc, and the resource must be null
+		}
+		record(ndx, slot);
 	}
 
-	// Resolve root signature
-	/////////////////////////
-
-	// Resolve root parameters
-	D3D12_ROOT_PARAMETER1 rootParams[1] = {};
-	rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-	rootParams[0].Constants.Num32BitValues = XPlatConstants::maxNumRootConstants;
-	rootParams[0].Constants.RegisterSpace = 0; // Not quite certain about these
-	rootParams[0].Constants.ShaderRegister = 0;
-
-	// Set-up root signature description
-	D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootSigDesc = {};
-	rootSigDesc.Desc_1_1.NumParameters = 1;
-	rootSigDesc.Desc_1_1.pParameters = rootParams;
-	rootSigDesc.Desc_1_1.NumStaticSamplers = bindList.staticSamplersEnabled[0] && bindList.staticSamplersEnabled[1] ? 2 :
-		bindList.staticSamplersEnabled[0] || bindList.staticSamplersEnabled[1] ? 1 :
-		/*!bindList.pointSamplerEnabled && !bindList.linearSamplerEnabled ? :*/ 0;
-	rootSigDesc.Desc_1_1.pStaticSamplers = (rootSigDesc.Desc_1_1.NumStaticSamplers == 0) ? nullptr : staticSamplers;
-	rootSigDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
-	rootSigDesc.Desc_1_1.Flags = mayUseGraphics ? rootSigDesc.Desc_1_1.Flags | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT : rootSigDesc.Desc_1_1.Flags;
-	rootSigDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-
-	// Create root signature
-	ID3DBlob* serializedRootSig = nullptr;
-	ID3DBlob* errBlob = nullptr;
-	HRESULT hr = D3D12SerializeVersionedRootSignature(&rootSigDesc, &serializedRootSig, &errBlob);
-
-	if (!SUCCEEDED(hr))
-	{
-		const char* error = (char*)errBlob->GetBufferPointer();
-		assert(SUCCEEDED(hr));
-	}
-
-	device->CreateRootSignature(0, serializedRootSig->GetBufferPointer(), serializedRootSig->GetBufferSize(), IID_PPV_ARGS(&rootSigs[pipelineID]));
-
-	// Return handle
+	// The frame's root signature
 	DataHandle<D3D_ROOTSIG> rootsig;
-	rootsig.index = pipelineID;
+	rootsig.index = frameID;
 	metadata.rootsig = rootsig;
 	return metadata;
 }
@@ -1306,7 +1334,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateComputePSO(const char* precomp
 
 	// Generate PSO
 	D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc;
-	psoDesc.pRootSignature = rootSigs[descriptors.index].Get();
+	psoDesc.pRootSignature = frameDescriptorDomains[descriptors.index].rootSig.Get();
 	psoDesc.CS.BytecodeLength = bytecode.length;
 	psoDesc.CS.pShaderBytecode = &bytecode.data[0];
 	psoDesc.NodeMask = 0; // No multi-adapter support atm
@@ -1452,7 +1480,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateGraphicsPSO(const char* precom
 	{
 		// Initial raster setup
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc;
-		psoDesc.pRootSignature = rootSigs[descriptors.index].Get();
+		psoDesc.pRootSignature = frameDescriptorDomains[descriptors.index].rootSig.Get();
 
 		psoDesc.VS.BytecodeLength = bytecodeVS.length;
 		psoDesc.VS.pShaderBytecode = &bytecodeVS.data[0];
@@ -1674,7 +1702,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateRayPSO(const char* precompiled
 	// Want to get through PSO setup + work submission + asset loading + my first frame for now
 	subobjects[ROOT_SIG].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
 	auto globalRootSigDesc = (D3D12_GLOBAL_ROOT_SIGNATURE*)subobjects[ROOT_SIG].pDesc;
-	globalRootSigDesc->pGlobalRootSignature = rootSigs[descriptors.index].Get();
+	globalRootSigDesc->pGlobalRootSignature = frameDescriptorDomains[descriptors.index].rootSig.Get();
 
 	// Shader config (payload & attribute sizes)
 	subobjects[SHADER_CONFIG].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
@@ -2387,9 +2415,11 @@ void DXWrapper::BindComputeResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHan
 {
 	const ComPtr<ID3D12GraphicsCommandList>& cmdList = cmdLists[pipe_work.index];
 
-	ID3D12DescriptorHeap* _descriptorHeaps[1] = { descriptorHeaps[pipelineID].genericResrcViews.Get() };
-	cmdList->SetDescriptorHeaps(1, _descriptorHeaps); // Must be bound before root-sig for dynamic resource support (only on compute for now)
-	cmdList->SetComputeRootSignature(rootSigs[rootSig.index].Get());
+	// [rootSig] indexes the frame's descriptor domain; the heap must be set before the root signature for directly-indexed heaps
+	const FrameDescriptorDomain& domain = frameDescriptorDomains[rootSig.index];
+	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heap.Get() };
+	cmdList->SetDescriptorHeaps(1, _descriptorHeaps);
+	cmdList->SetComputeRootSignature(domain.rootSig.Get());
 	cmdList->SetComputeRoot32BitConstants(0, numRootConstants, rootConstants, 0);
 }
 
@@ -2398,13 +2428,10 @@ void DXWrapper::BindGFX_Resources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle
 {
 	// Set GFX descriptors (CBV/SRV/UAV) & root signature
 	const ComPtr<ID3D12GraphicsCommandList>& cmdList = cmdLists[pipe_work.index];
-	ID3D12DescriptorHeap* _descriptorHeaps[1] = { descriptorHeaps[pipelineID].genericResrcViews.Get(),
-		/* descriptorHeaps[pipelineID].samplerViews.Get(),
-		descriptorHeaps[pipelineID].depthStencilViews.Get(),
-		descriptorHeaps[pipelineID].renderTargetViews.Get()*/ };
-
+	const FrameDescriptorDomain& domain = frameDescriptorDomains[rootSig.index];
+	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heap.Get() };
 	cmdList->SetDescriptorHeaps(1, _descriptorHeaps);
-	cmdList->SetGraphicsRootSignature(rootSigs[rootSig.index].Get());
+	cmdList->SetGraphicsRootSignature(domain.rootSig.Get());
 	cmdList->SetGraphicsRoot32BitConstants(0, numRootConstants, rootConstants, 0);
 
 	// If drawing to the backbuffer, transition its resource to RENDER_TARGET before drawing/binding

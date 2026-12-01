@@ -114,19 +114,24 @@ public:
 		// Only one AS per-pipeline (matches one vbo/ibo for each)
 		bool tlasEnabled;
 
-		// Static samplers are hardcoded, so users just switch each one on/off and the number to use is decoded when we resolve each pipeline's root-signature
+		// Static samplers are hardcoded, and every frame's root signature declares both (point in s0, linear in s1),
+		// so these are informational only now
 		bool staticSamplersEnabled[NUM_STATIC_SAMPLERS];
 	};
 
 	struct BindingMetadata
 	{
 		uint64_t orderedUntypedResourceHandles[XPlatConstants::maxResourcesPerPipeline] = {};
+		uint32_t descriptorIndices[XPlatConstants::maxResourcesPerPipeline] = {}; // Index into the frame's descriptor heap, per resource above
 		uint32_t numResources;
 
-		DataHandle<D3D_ROOTSIG> rootsig;
+		DataHandle<D3D_ROOTSIG> rootsig; // Index is the frame ID; every pipeline in a frame shares one root signature + descriptor heap
 	};
 
-	static BindingMetadata ResolveRootSignature(ResourceBindList bindings, bool mayUseGraphics, uint32_t pipelineID);
+	// Create (or reuse) descriptors for [bindings] in the given frame's bindless heap, and return their indices.
+	// Resources shared between a frame's stages get one descriptor per view, so their index is the same in every stage.
+	// The frame's heap + root signature are created on first use.
+	static BindingMetadata ResolveDescriptors(ResourceBindList bindings, uint32_t frameID);
 	static DataHandle<D3D_RASTER_INPUT_LAYOUT> ResolveInputLayout(StandardResrcFmts* elementFormats, VertexEltSemantics* semantics, uint32_t numEltsPerVert);
 
 private:

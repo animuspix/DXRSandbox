@@ -153,7 +153,7 @@ public:
 
 		for (uint32_t i = 0; i < numStages; i++)
 		{
-			pipes[i].init(stageDynamism[i]);
+			pipes[i].init(stageDynamism[i], id);
 		}
 
 		// Simple zero-init

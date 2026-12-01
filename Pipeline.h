@@ -87,7 +87,7 @@ class Pipeline
 public:
 	// Pipelines are set-up piecemeal, so constructor intentionally does nothing except generating & saving an ID value to help organize API work
 	Pipeline() {};
-	void init(bool isDynamic);
+	void init(bool isDynamic, uint32_t frameID); // [frameID] selects the bindless descriptor heap + root signature this pipeline shares with the rest of its frame
 
 	// Not sure how to implement this one, might be type issues with resources
 	~Pipeline() {};
@@ -366,5 +366,8 @@ private:
 
 	// Pipeline ID, generated at construction
 	uint32_t id = 0;
+
+	// The frame (render mode) this pipeline belongs to; pipelines in the same frame share one descriptor heap + root signature
+	uint32_t frameID = 0;
 };
 

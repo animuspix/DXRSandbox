@@ -5,6 +5,7 @@
 namespace XPlatConstants
 {
 	static constexpr uint32_t maxNumPipelines = 16;
+	static constexpr uint32_t maxNumFrames = 4; // Each Frame (render mode) owns one bindless descriptor heap + root signature, shared by all of its pipelines
 	static constexpr uint32_t maxResourcesPerPipeline = 32;
 	static constexpr uint32_t maxVBufferStride = 1024;
 	static constexpr uint32_t eltSizeInBytes = 16; // Assumes all vertex elements are vec4 (smaller elements & per-vertex matrices are unsupported by DXRSandbox)

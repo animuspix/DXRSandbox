@@ -74,6 +74,6 @@ private:
 	// Possible frame layouts
 	Frame<COMPUTE_STAGES::COMPUTE_NUM_STAGES, (uint32_t)RENDER_MODE::MODE_COMPUTE> compute_frame; // Sptial hashing, ubershader, presentation
 	Frame<HYBRID_STAGES::HYBRID_NUM_STAGES, (uint32_t)RENDER_MODE::MODE_HYBRID> hybrid_frame; // Primary rays, ubershader, presentation
-	Frame<SHADER_TABLE_STAGES::SHADER_TABLE_NUM_STAGES, (uint32_t)RENDER_MODE::MODE_COMPUTE> shader_table_frame; // Ray/path dispatch, presentation
+	Frame<SHADER_TABLE_STAGES::SHADER_TABLE_NUM_STAGES, (uint32_t)RENDER_MODE::MODE_SHADER_TABLES> shader_table_frame; // Ray/path dispatch, presentation
 };
 
