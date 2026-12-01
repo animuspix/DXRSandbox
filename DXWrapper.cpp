@@ -2,7 +2,7 @@
 
 #include <wrl/client.h>
 #include <d3d12.h>
-#include <dxgi1_3.h>
+#include <dxgi1_4.h> // IDXGIAdapter3::QueryVideoMemoryInfo
 #include <winerror.h>
 #include <cassert>
 #include <stdio.h>
@@ -227,6 +227,26 @@ constexpr uint32_t maxResourceBytes = maxBytesPerHeap * NUM_HEAP_TYPES;
 constexpr uint32_t nonResourceBytesEstimated = 10 * 1024 * 1024;
 constexpr uint32_t maxRHIBytes = maxResourceBytes + nonResourceBytesEstimated;
 
+// How much GPU memory the OS will let this process use on [adapter]. This is what [maxRHIBytes] has to fit in.
+// [DXGI_ADAPTER_DESC1::DedicatedVideoMemory] undercounts on integrated GPUs: it only reports the small carve-out
+// reserved at boot, while the GPU actually allocates from shared system memory. On UMA adapters the whole pool is
+// reported as the local segment group, so the local budget is the right number for both iGPUs and dGPUs.
+static uint64_t QueryAdapterBudgetBytes(IDXGIAdapter1* adapter, const DXGI_ADAPTER_DESC1& desc)
+{
+	Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3 = nullptr;
+	if (SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&adapter3))))
+	{
+		DXGI_QUERY_VIDEO_MEMORY_INFO localInfo = {};
+		if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &localInfo)))
+		{
+			return localInfo.Budget;
+		}
+	}
+
+	// Fallback for adapters without IDXGIAdapter3 (should be none on Windows 10+)
+	return desc.DedicatedVideoMemory;
+}
+
 ComPtr<ID3D12Heap> resourceHeaps[NUM_HEAP_TYPES];
 uint64_t heapOffsets[NUM_HEAP_TYPES] = {}; // One heap-offset/heap
 
@@ -293,7 +313,8 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 		DXGI_ADAPTER_DESC1 tmpGPUInfo;
 		hr = gpuHW->GetDesc1(&tmpGPUInfo); // Get descriptions for iterated adapters
 
-		if (tmpGPUInfo.DedicatedVideoMemory >= maxRHIBytes) // Less arbitrary test here, driven by global GPU memory estimates
+		const uint64_t adapterBudgetBytes = QueryAdapterBudgetBytes(gpuHW.Get(), tmpGPUInfo);
+		if (adapterBudgetBytes >= maxRHIBytes) // Less arbitrary test here, driven by global GPU memory estimates
 		{
 			if (!(tmpGPUInfo.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) // Skip past any defined software adapters (might want to change this to support running on WARP for newer features/testing)
 			{
@@ -313,7 +334,7 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 	if (!dgpuFound)
 	{
 		wchar_t log[256] = {};
-		wsprintf(log, L"Either no DX12_2 gpu found, or the available GPU had less than %u bytes of dedicated memory\n", maxRHIBytes);
+		wsprintf(log, L"Either no DX12_2 gpu found, or the available GPU's memory budget was under %u bytes\n", maxRHIBytes);
 		OutputDebugString(log);
 		assert(false);
 		return false;
