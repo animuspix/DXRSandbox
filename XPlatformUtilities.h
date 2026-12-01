@@ -16,12 +16,7 @@ namespace XPlatConstants
 	static constexpr uint32_t maxNumRootConstants = maxResourcesPerPipeline;
 	static constexpr uint32_t maxNumRenderTargetsPerPipeline() // Additional render-targets beyond this can be bound as read/write textures
 	{
-#ifdef DX12
 		return 8;  // Fixed by the D3D12_GRAPHICS_PIPELINE_STATE_DESC definition (see: https://docs.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_graphics_pipeline_state_desc)
-#else 
-		// We should figure this out before we can port other APIs (such as VK)
-#error
-#endif
 	}
 };
 

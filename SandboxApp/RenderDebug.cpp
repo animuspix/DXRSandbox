@@ -7,7 +7,6 @@
 #include <chrono>
 #include <pix3.h>
 
-#ifdef DX12
 void BeginPIXCap(wchar_t* captureTimeStr)
 {
 	std::wstring wstr(L"dxrSandboxCap");
@@ -26,28 +25,11 @@ void EndPIXCap()
 {
 	PIXEndCapture(false);
 }
-#endif
-
-#ifdef VK
-void BeginRenderdocCap(wchar_t* captureTimeStr)
-{
-	// Trigger capture through Renderdoc's Python API
-}
-
-void EndRenderdocCap()
-{
-	// Not sure if this is necessary or not
-}
-#endif
 
 void RenderDebug::Init()
 {
-#ifdef DX12
 	// Load PIX capture library in profile mode
 	PIXLoadLatestWinPixGpuCapturerLibrary();
-#else
-	// Reboot application through Renderdoc via Python
-#endif
 }
 
 void RenderDebug::BeginCapture()
@@ -59,30 +41,13 @@ void RenderDebug::BeginCapture()
 	wchar_t capture_time_charbuf[1024] = {};
 	swprintf_s(capture_time_charbuf, L"%llu", captureTime);
 
-#ifdef DX12
-	// DX12 captures assume title launched from PIX
+	// Captures assume the title was launched from PIX
 	BeginPIXCap(capture_time_charbuf);
-#endif
-
-#ifdef VK
-	// Vulkan captures assume title launched from Renderdoc
-	BeginRenderdocCap(capture_time_charbuf);
-#endif
 }
 
 void RenderDebug::EndCapture()
 {
-#ifdef PROFILE
-#ifdef DX12
-	// DX12 captures assume title launched from PIX
 	EndPIXCap();
-#endif
-
-#ifdef VK
-	// Vulkan captures assume title launched from Renderdoc
-	EndRenderdocCap();
-#endif
-#endif
 }
 
 #else

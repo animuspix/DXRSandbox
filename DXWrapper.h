@@ -32,7 +32,6 @@
 // delegate their final API objects & calls to be stored/invoked here
 
 // Lots of stuff here (like max resources/pipeline and max stride/vertex) should really go in an intermediate layer while absolute core behaviours are implemented in API code
-// When I get around to implementing VKWrapper I'll make sure to separate that out & hopefully reduce the amount that needs to be reimplemented for Vulkan
 
 // All definitions that require dependencies restricted to DXWrapper.cpp to reduce header leaks
 enum D3D_OBJ_FMT

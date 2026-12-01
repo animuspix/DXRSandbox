@@ -1,21 +1,8 @@
 #pragma once
 
-// DXRSandbox uses GLM for Vulkan, DirectXMath for DX12
+// DXRSandbox uses DirectXMath for CPU-side vector maths
 
 #include <cmath>
-
-#ifdef VULKAN
-
-#include "thirdparty/glm-0.9.9.8/glm/mat3x4.hpp"
-using matrix = glm::mat4x4;
-using vec4 = glm::vec4;
-using float4 = glm::vec4;
-using frac = glm::frac;
-
-#define vec4FromFloat4(f4) f4
-
-#elif DX12
-
 #include <DirectXMath.h>
 
 using matrix = DirectX::XMMATRIX;
@@ -32,8 +19,6 @@ using uint4 = DirectX::XMUINT4;
 #define vec4Div(u, v) DirectX::XMVectorDivide(u, v)
 
 #define normalize(u) DirectX::XMVector3Normalize(u)
-
-#endif
 
 #ifndef SHADER_MATH
 #include "Shaders/shaderMath.h"

@@ -136,14 +136,9 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 	// Initialize render debug support
 	RenderDebug::Init();
 
-	// Initialize the active API wrapper
-	// To be replaced with an intermediate RHI, eventually
+	// Initialize the API wrapper
 	const uint32_t screenWidth = static_cast<uint32_t>(frameConstants->screenWidth), screenHeight = static_cast<uint32_t>(frameConstants->screenHeight);
-#ifdef DX12
 	DXWrapper::Init(hwnd, screenWidth, screenHeight, true);
-#else
-	VKWrapper::Init(hwnd, screenWidth, screenHeight, true);
-#endif
 
 	// Compute
 	//////////
