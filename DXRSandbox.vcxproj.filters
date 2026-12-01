@@ -39,6 +39,9 @@
     <ClInclude Include="ResourceEnums.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ResourceTraits.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="Math.h">
       <Filter>Header Files</Filter>
     </ClInclude>

@@ -348,6 +348,7 @@
     <ClInclude Include="Pipeline.h" />
     <ClInclude Include="RasterSettings.h" />
     <ClInclude Include="ResourceEnums.h" />
+    <ClInclude Include="ResourceTraits.h" />
     <ClInclude Include="Shader.h" />
     <ClInclude Include="targetver.h" />
     <ClInclude Include="XPlatformUtilities.h" />

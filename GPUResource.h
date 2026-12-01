@@ -7,6 +7,7 @@
 #include <cassert>
 #include <typeinfo>
 #include "ResourceEnums.h"
+#include "ResourceTraits.h"
 #include "RasterSettings.h"
 
 #include "CPUMemory.h"
@@ -15,11 +16,8 @@ template<ResourceViews variant>
 struct GPUResource
 {
 	// For these purposes mesh "dimensions" refer to the length of a vertex/index buffer in vertices/indices, not the  volume of its bounding box/rect/line
-	static constexpr uint32_t numDimensions = variant == ResourceViews::TEXTURE_DIRECT_WRITE ? 2 :
-		variant == ResourceViews::TEXTURE_SUPPORTS_SAMPLING ? 2 :
-		variant == ResourceViews::TEXTURE_RENDER_TARGET ? 2 :
-		variant == ResourceViews::TEXTURE_DEPTH_STENCIL ? 2 :
-		1;
+	using traits = ResourceTraits<variant>;
+	static constexpr uint32_t numDimensions = traits::numDimensions;
 
 	// Dynamically selected constructor argument layouts, depending on resource type
 	struct resrc_descs_shared
@@ -125,21 +123,19 @@ struct GPUResource
 	};
 
 	// The type of description associated with a specific resource
-	static constexpr bool typedBuffer = variant == ResourceViews::CBUFFER || variant == ResourceViews::STRUCTBUFFER_RW;
-	static constexpr bool texture = variant == ResourceViews::TEXTURE_SUPPORTS_SAMPLING || variant == ResourceViews::TEXTURE_DIRECT_WRITE ||
-		variant == ResourceViews::TEXTURE_RENDER_TARGET || variant == ResourceViews::TEXTURE_DEPTH_STENCIL;
-
-	static constexpr bool stdTexture = texture && !(variant == ResourceViews::TEXTURE_DEPTH_STENCIL);
-	static constexpr bool depthStencil = variant == ResourceViews::TEXTURE_DEPTH_STENCIL;
-	static constexpr bool ibuffer = variant == ResourceViews::IBUFFER;
-	static constexpr bool vbuffer = variant == ResourceViews::VBUFFER;
+	static constexpr bool typedBuffer = traits::isTypedBuffer;
+	static constexpr bool texture = traits::isTexture;
+	static constexpr bool stdTexture = traits::isStdTexture;
+	static constexpr bool depthStencil = traits::isDepthStencil;
+	static constexpr bool ibuffer = traits::isIBuffer;
+	static constexpr bool vbuffer = traits::isVBuffer;
 
 	using vbufferSelector = typename std::conditional<vbuffer, resrc_desc_vbuffer_fmt, resrc_desc_accelStruct_fmt>::type;
 	using ibufferSelector = typename std::conditional<ibuffer, resrc_desc_ibuffer_fmt, vbufferSelector>::type;
 	using textureSelector = typename std::conditional<texture, resrc_desc_texture_fmt, ibufferSelector>::type;
 	using resrc_desc = typename std::conditional<typedBuffer, resrc_desc_custom_fmt, textureSelector>::type;
 
-	using AccessPermissions = typename std::conditional<texture, GPUResrcPermSetTextures, GPUResrcPermSetGeneric>::type;
+	using AccessPermissions = typename traits::Permissions;
 private:
 	// Expecting to expand parameter structs here once I've generated each interface in DXWrapper
 	/////////////////////////////////////////////////////////////////////////////////////////////
@@ -229,11 +225,7 @@ private:
 
 	static constexpr D3D_OBJ_FMT d3dClassicResrcFinder()
 	{
-		return variant == ResourceViews::VBUFFER ? D3D_VBUFFER :
-			variant == ResourceViews::IBUFFER ? D3D_IBUFFER :
-			variant == ResourceViews::STRUCTBUFFER_RW ? D3D_STRUCTBUFFER :
-			variant == ResourceViews::CBUFFER ? D3D_CBUFFER :
-			D3D_TEXTURE; // All remaining variants are non-classic resources (AS), or different types of texture
+		return traits::isAccelStruct ? D3D_TEXTURE : traits::handleFormat; // Accel structures use a BLAS/TLAS pair instead (see resrc_ty); D3D_TEXTURE keeps the unused generator signature valid
 	}
 
 	struct StandardResrcTransitionGenerator
@@ -313,10 +305,8 @@ public:
 		// Vertex buffers and structured buffers can technically be transitioned easily, but vertex buffers come with a lot of implied state (input layout dependency, vertex element formats, vertex element counts...) that are difficult to supply for structbuffers
 		// and would make the RHI much more complicated if vbuffer/structbuffer transitions were supported
 		// Transitions for these resources can still be simulated with copies, e.g. vertex data can be copied into a structured buffer to allow alternating between hardware and software rasterization
-		if (variant == ResourceViews::IBUFFER || variant == ResourceViews::RT_ACCEL_STRUCTURE || variant == ResourceViews::CBUFFER || variant == ResourceViews::VBUFFER || variant == ResourceViews::STRUCTBUFFER_RW)
-		{
-			assert(srcVariant == variant);
-		}
+		// Runtime check: Pipeline's RegisterSharedResrc dispatches on a runtime view, so every src/dst pairing gets instantiated
+		assert((ResourceTraits<variant>::canChangeView || srcVariant == variant) && "Only textures can be shared under a different view");
 
 		// Everything will be defined already, so initialization is fast & easy
 		memcpy(this, _src, sizeof(GPUResource<srcVariant>)); // Incredibly sketchy, but effectively subverts access restrictions ^_^'

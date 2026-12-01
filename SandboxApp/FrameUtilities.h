@@ -39,12 +39,12 @@ namespace frameTypes
 
 			typename GPUResource<_variant>::resrc_desc desc;
 			static constexpr ResourceViews variant = _variant;
-			Pipeline::ResourcePermSetSelector<_variant>::permissionType permissions;
+			typename ResourceTraits<_variant>::Permissions permissions;
 			uint32_t bindID;
 
 			PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Fulfil(Pipeline& pipe)
 			{
-				return pipe.RegisterResource(desc, permissions);
+				return pipe.RegisterResource<_variant>(desc, permissions);
 			}
 		};
 
@@ -350,7 +350,7 @@ namespace frameTypes
 			}
 
 			template<ResourceViews variant>
-			StageBindingHandle<variant, frameID> append(GPUResource<variant>::resrc_desc desc, Pipeline::ResourcePermSetSelector<variant>::permissionType permissions, uint32_t stage) requires DynamicResourceView<variant>
+			StageBindingHandle<variant, frameID> append(GPUResource<variant>::resrc_desc desc, typename ResourceTraits<variant>::Permissions permissions, uint32_t stage) requires DynamicResourceView<variant>
 			{
 				const uint32_t requestID = (frameID * maxRequestsTotal) + CountRequestsTotal();
 				return buffer.RetrieveRequestBuffer<variant>().append(desc, permissions, requestID, stage);
@@ -379,7 +379,7 @@ namespace frameTypes
 			static constexpr uint32_t maxRequests = decltype(buffer)::maxRequests;
 
 			template<ResourceViews variant>
-			PersistentBindingHandle<variant, frameID> append(GPUResource<variant>::resrc_desc desc, Pipeline::ResourcePermSetSelector<variant>::permissionType permissions) requires DynamicResourceView<variant>
+			PersistentBindingHandle<variant, frameID> append(GPUResource<variant>::resrc_desc desc, typename ResourceTraits<variant>::Permissions permissions) requires DynamicResourceView<variant>
 			{
 				const uint32_t requestID = buffer.CountRequestsTotal() | persistentIDMask; // Beeg mask to avoid clashes with per-stage bindings
 

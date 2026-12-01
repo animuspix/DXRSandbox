@@ -227,8 +227,8 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterRenderTarget(G
 	currBundle.renderTargets[currBundle.numRenderTargets] = GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>();
 	currBundle.renderTargets[currBundle.numRenderTargets].InitFromScratch(desc, accessSettings, id);
 
-	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numRenderTargets, ResourceViews::TEXTURE_DIRECT_WRITE, id);
-	currBundle.numTexturesReadOnly++;
+	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numRenderTargets, ResourceViews::TEXTURE_RENDER_TARGET, id);
+	currBundle.numRenderTargets++;
 
 	return handle;
 }
@@ -401,11 +401,6 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterIBuffer(Pipeli
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
 	return RegisterSharedResrc<ResourceViews::IBUFFER>(currBundle.ibuffer, sharedIbufferHandle, id, 0);
-}
-
-PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterAccelerationStructure(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedAS_Handle)
-{
-	return {}; // Unimplemented atm
 }
 
 GPUResource<ResourceViews::CBUFFER>* Pipeline::DecodeCBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> cbufferHandle)

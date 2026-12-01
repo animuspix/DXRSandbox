@@ -26,28 +26,21 @@ enum class ResourceViews
 
 static constexpr uint32_t NUM_RESOURCE_VIEWS = static_cast<uint32_t>(ResourceViews::NUM_VARIANTS);
 
+// Note: these are plain boolean concepts. They used to be written as `requires { expr; }`, which only checks that the
+// expression compiles, not that it's true, so every view satisfied all three
 template<ResourceViews view>
-concept BufferView = requires
-{
-	view == ResourceViews::VBUFFER || view == ResourceViews::IBUFFER || view == ResourceViews::STRUCTBUFFER_RW || view == ResourceViews::CBUFFER;
-};
+concept BufferView = (view == ResourceViews::VBUFFER || view == ResourceViews::IBUFFER || view == ResourceViews::STRUCTBUFFER_RW || view == ResourceViews::CBUFFER);
 
 template<ResourceViews view>
-concept TextureView = requires
-{
+concept TextureView = (view == ResourceViews::TEXTURE_DIRECT_WRITE || view == ResourceViews::TEXTURE_SUPPORTS_SAMPLING ||
+	view == ResourceViews::TEXTURE_RENDER_TARGET || view == ResourceViews::TEXTURE_DEPTH_STENCIL);
+
+template<ResourceViews view>
+concept DynamicResourceView = (view == ResourceViews::VBUFFER ||
+	view == ResourceViews::IBUFFER ||
+	view == ResourceViews::STRUCTBUFFER_RW ||
 	view == ResourceViews::TEXTURE_DIRECT_WRITE || view == ResourceViews::TEXTURE_SUPPORTS_SAMPLING ||
-		view == ResourceViews::TEXTURE_RENDER_TARGET || view == ResourceViews::TEXTURE_DEPTH_STENCIL;
-};
-
-template<ResourceViews view>
-concept DynamicResourceView = requires
-{
-	view == ResourceViews::VBUFFER ||
-		view == ResourceViews::IBUFFER ||
-		view == ResourceViews::STRUCTBUFFER_RW ||
-		view == ResourceViews::TEXTURE_DIRECT_WRITE || view == ResourceViews::TEXTURE_SUPPORTS_SAMPLING ||
-		view == ResourceViews::TEXTURE_RENDER_TARGET || view == ResourceViews::TEXTURE_DEPTH_STENCIL;
-};
+	view == ResourceViews::TEXTURE_RENDER_TARGET || view == ResourceViews::TEXTURE_DEPTH_STENCIL);
 
 enum class TextureViews
 {

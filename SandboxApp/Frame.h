@@ -174,17 +174,17 @@ public:
 	void RegisterCBuffer(GPUResource<ResourceViews::CBUFFER>::resrc_desc desc)
 	{
 		// CBuffers are always shared, so register on the first pass and copy to the others
-		cbufferHandle = pipes[0].RegisterCBuffer(desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC::GENERIC_RESRC_ACCESS_DIRECT_READS);
+		cbufferHandle = pipes[0].RegisterResource<ResourceViews::CBUFFER>(desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC::GENERIC_RESRC_ACCESS_DIRECT_READS);
 
 		for (uint32_t i = 1; i < numStages; i++)
 		{
-			pipes[i].RegisterCBuffer(cbufferHandle);
+			pipes[i].RegisterSharedResource(cbufferHandle, ResourceViews::CBUFFER);
 		}
 	}
 
 	template<ResourceViews variant>
 		requires DynamicResourceView<variant>
-	frameTypes::StageBindingHandle<variant, id> RegisterPerStageResource(GPUResource<variant>::resrc_desc desc, uint32_t stage, Pipeline::ResourcePermSetSelector<variant>::permissionType permissions)
+	frameTypes::StageBindingHandle<variant, id> RegisterPerStageResource(GPUResource<variant>::resrc_desc desc, uint32_t stage, typename ResourceTraits<variant>::Permissions permissions)
 	{
 		static_assert(variant != ResourceViews::CBUFFER, "See RegisterCBuffer for constant buffer registration; per-stage constants are unsupported in the RHI");
 
@@ -193,7 +193,7 @@ public:
 
 	template<ResourceViews variant>
 		requires DynamicResourceView <variant>
-	frameTypes::PersistentBindingHandle<variant, id> RegisterPersistentResource(GPUResource<variant>::resrc_desc desc, Pipeline::ResourcePermSetSelector<variant>::permissionType permissions)
+	frameTypes::PersistentBindingHandle<variant, id> RegisterPersistentResource(GPUResource<variant>::resrc_desc desc, typename ResourceTraits<variant>::Permissions permissions)
 	{
 		static_assert(variant != ResourceViews::CBUFFER, "See RegisterCBuffer for constant buffer registration, per-stage constants are unsupported in the RHI");
 

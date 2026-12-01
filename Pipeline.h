@@ -2,6 +2,7 @@
 
 #include "DXWrapper.h"
 #include "GPUResource.h"
+#include "ResourceTraits.h"
 #include "Shader.h"
 #include "RasterSettings.h"
 #include "Math.h"
@@ -96,111 +97,36 @@ public:
 	// (only valid after ResolveBindings)
 	const uint32_t GetBindingIndex(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> handle) const;
 
-	// Registration functions for each supported resource
-	// Shared resources are automatically registered as dependencies, with appropriate transition barriers if needed
-	// Certain resources can be shared with an implied change in resource variant (e.g. a read-only texture shared through RegisterRWTexture) - this pattern is how we detect & process resource state transitions
-	// Descriptors still need to exist in-order for the pipeline's root signature to be valid, so the part where we generate those just-in-time is all fine - this just avoids duplicating the resources themselves
+	// Resource registration
+	// One entry point per direction: RegisterResource creates a resource in this pass, RegisterSharedResource reuses one from
+	// another pass (under the same view, or a different view for textures). Shared textures get their barriers resolved per-pass
+	// by the owning Frame (Frame::ResolvePassTransitions). Descriptors are created later, in ResolveBindings()
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterCBuffer(GPUResource<ResourceViews::CBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterStructBuffer(GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureDirectWrite(GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureSampleable(GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterRenderTarget(GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterDepthStencil(GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterVBuffer(GPUResource<ResourceViews::VBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterIBuffer(GPUResource<ResourceViews::IBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterAccelerationStructure(GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
-
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterCBuffer(GPUResource<ResourceViews::CBUFFER>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings) { return RegisterCBuffer(desc, GPUResrcPermSetGeneric(accessSettings)); };
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterStructBuffer(GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings) { return RegisterStructBuffer(desc, GPUResrcPermSetGeneric(accessSettings)); };
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureDirectWrite(GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES accessSettings)
+	template<ResourceViews view>
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(typename GPUResource<view>::resrc_desc desc, typename ResourceTraits<view>::Permissions permissions)
 	{
-		return RegisterTextureDirectWrite(desc, GPUResrcPermSetTextures(accessSettings));
-	};
-
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureSampleable(GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES accessSettings)
-	{
-		return RegisterTextureSampleable(desc, GPUResrcPermSetTextures(accessSettings));
-	};
-
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterRenderTarget(GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES accessSettings)
-	{
-		return RegisterRenderTarget(desc, GPUResrcPermSetTextures(accessSettings));
-	};
-
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterDepthStencil(GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES accessSettings)
-	{
-		return RegisterDepthStencil(desc, GPUResrcPermSetTextures(accessSettings));
-	};
-
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterVBuffer(GPUResource<ResourceViews::VBUFFER>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings) { return RegisterVBuffer(desc, GPUResrcPermSetGeneric(accessSettings)); };
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterIBuffer(GPUResource<ResourceViews::IBUFFER>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings) { return RegisterIBuffer(desc, GPUResrcPermSetGeneric(accessSettings)); };
-
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterAccelerationStructure(GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings)
-	{
-		return RegisterAccelerationStructure(desc, GPUResrcPermSetGeneric(accessSettings));
-	};
-
-	template<ResourceViews variant>
-	struct ResourcePermSetSelector
-	{
-		using permissionType = std::conditional_t<variant == ResourceViews::IBUFFER ||
-			variant == ResourceViews::VBUFFER ||
-			variant == ResourceViews::STRUCTBUFFER_RW ||
-			variant == ResourceViews::RT_ACCEL_STRUCTURE ||
-			variant == ResourceViews::CBUFFER,
-			GPUResrcPermSetGeneric,
-			GPUResrcPermSetTextures>;
-	};
-
-	template<ResourceViews variant>
-	struct ResourcePermissionsSelector
-	{
-		using permissionType = std::conditional_t<variant == ResourceViews::IBUFFER ||
-			variant == ResourceViews::VBUFFER ||
-			variant == ResourceViews::STRUCTBUFFER_RW ||
-			variant == ResourceViews::RT_ACCEL_STRUCTURE ||
-			variant == ResourceViews::CBUFFER,
-			GPU_RESRC_ACCESS_PERMISSIONS_GENERIC,
-			GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES>;
-	};
-
-	// Generic/overloaded alternative calls
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::CBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings) { return RegisterCBuffer(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings) { return RegisterStructBuffer(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE>::resrc_desc desc, GPUResrcPermSetTextures accessSettings) { return RegisterTextureDirectWrite(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>::resrc_desc desc, GPUResrcPermSetTextures accessSettings) { return RegisterTextureSampleable(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>::resrc_desc desc, GPUResrcPermSetTextures accessSettings) { return RegisterRenderTarget(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL>::resrc_desc desc, GPUResrcPermSetTextures accessSettings) { return RegisterDepthStencil(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::VBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings) { return RegisterVBuffer(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::IBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings) { return RegisterIBuffer(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings) { return RegisterAccelerationStructure(desc, accessSettings); }
-
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings) { return RegisterStructBuffer(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES accessSettings) { return RegisterTextureDirectWrite(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES accessSettings) { return RegisterTextureSampleable(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES accessSettings) { return RegisterRenderTarget(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES accessSettings) { return RegisterDepthStencil(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::VBUFFER>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings) { return RegisterVBuffer(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::IBUFFER>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings) { return RegisterIBuffer(desc, accessSettings); }
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterResource(GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>::resrc_desc desc, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC accessSettings) { return RegisterAccelerationStructure(desc, accessSettings); }
-
-	// Resource sharing/transition interfaces
-
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterCBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedCBufferHandle);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterStructBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedStructBufferHandle);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureSampleable(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedSampleableTextureHandle);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureDirectWrite(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedDirectWriteTextureHandle);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterRenderTarget(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedRenderTargetHandle);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterVBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedVbufferHandle);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterIBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedIbufferHandle);
-	//PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterAccelerationStructure(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedAS_Handle);
+		if constexpr (view == ResourceViews::CBUFFER) return RegisterCBuffer(desc, permissions);
+		else if constexpr (view == ResourceViews::STRUCTBUFFER_RW) return RegisterStructBuffer(desc, permissions);
+		else if constexpr (view == ResourceViews::TEXTURE_DIRECT_WRITE) return RegisterTextureDirectWrite(desc, permissions);
+		else if constexpr (view == ResourceViews::TEXTURE_SUPPORTS_SAMPLING) return RegisterTextureSampleable(desc, permissions);
+		else if constexpr (view == ResourceViews::TEXTURE_RENDER_TARGET) return RegisterRenderTarget(desc, permissions);
+		else if constexpr (view == ResourceViews::TEXTURE_DEPTH_STENCIL) return RegisterDepthStencil(desc, permissions);
+		else if constexpr (view == ResourceViews::VBUFFER) return RegisterVBuffer(desc, permissions);
+		else if constexpr (view == ResourceViews::IBUFFER) return RegisterIBuffer(desc, permissions);
+		else
+		{
+			static_assert(view == ResourceViews::RT_ACCEL_STRUCTURE, "Unhandled resource view");
+			return RegisterAccelerationStructure(desc, permissions);
+		}
+	}
 
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterSharedResource(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> handle, ResourceViews view)
 	{
 		switch (view)
 		{
+		case ResourceViews::CBUFFER:
+			return RegisterCBuffer(handle);
 		case ResourceViews::STRUCTBUFFER_RW:
 			return RegisterStructBuffer(handle);
 		case ResourceViews::TEXTURE_DIRECT_WRITE:
@@ -209,22 +135,19 @@ public:
 			return RegisterTextureSampleable(handle);
 		case ResourceViews::TEXTURE_RENDER_TARGET:
 			return RegisterRenderTarget(handle);
-		case ResourceViews::TEXTURE_DEPTH_STENCIL:
-			//pipes[stage].RegisterDepthStencil(handle);
-			OutputDebugStringA("Depth stencils cannot currently be reused across passes/stages");
-			assert(false);// Should implement using message boxes and the windows i/o pump
-			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
 		case ResourceViews::VBUFFER:
 			return RegisterVBuffer(handle);
 		case ResourceViews::IBUFFER:
 			return RegisterIBuffer(handle);
+		case ResourceViews::TEXTURE_DEPTH_STENCIL:
+			assert(false && "Depth stencils cannot currently be reused across passes/stages");
+			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
 		case ResourceViews::RT_ACCEL_STRUCTURE:
-			//return RegisterAccelerationStructure(handle);
+			assert(false && "Sharing acceleration structures across passes is unimplemented");
 			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
 		default:
+			assert(false && "Unsupported view (ResourceViews::NUM_VARIANTS is a counter, not a view)");
 			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
-			assert(false); // Unsupported view! Note ResourceViews::NUM_VARIANTS is a counting element, not a resource view itself (really need to implement messageboxes for errors like this)
-			break;
 		}
 	}
 
@@ -285,6 +208,25 @@ public:
 	uint32_t GetID() const { return id; }
 
 private:
+	// Per-view registration, behind RegisterResource / RegisterSharedResource
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterCBuffer(GPUResource<ResourceViews::CBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterStructBuffer(GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureDirectWrite(GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureSampleable(GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterRenderTarget(GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterDepthStencil(GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterVBuffer(GPUResource<ResourceViews::VBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterIBuffer(GPUResource<ResourceViews::IBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterAccelerationStructure(GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
+
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterCBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedCBufferHandle);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterStructBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedStructBufferHandle);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureSampleable(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedSampleableTextureHandle);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterTextureDirectWrite(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedDirectWriteTextureHandle);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterRenderTarget(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedRenderTargetHandle);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterVBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedVbufferHandle);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterIBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedIbufferHandle);
+
 	PipelineDependency* dependencies = nullptr;
 	uint32_t numDependencies = 0;
 	static constexpr uint32_t maxNumDependencies = XPlatConstants::maxResourcesPerPipeline;
