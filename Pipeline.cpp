@@ -64,8 +64,7 @@ public:
 	DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> vbufferView;
 	DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> ibufferView;
 
-	// Work to be done + work items to process in the pipeline
-	DXWrapper::DataHandle<D3D_CMD_LIST> cmdList;
+	// Work items to process in the pipeline
 	Shader<SHADER_TYPES::COMPUTE> computeShaders[XPlatConstants::maxNumComputeShaders];
 	uvec3 csDispatchAxes[XPlatConstants::maxNumComputeShaders];
 	uint32_t numComputeShaders = 0;
@@ -80,7 +79,7 @@ public:
 
 CPUMemory::ArrayAllocHandle<PipelineObjectBundle> pipelineData;
 
-void Pipeline::init(bool isDynamic, uint32_t _frameID)
+void Pipeline::init(uint32_t _frameID)
 {
 	id = idGenerator;
 	idGenerator++;
@@ -113,9 +112,7 @@ void Pipeline::init(bool isDynamic, uint32_t _frameID)
 
 	resolvedRootSig = false;
 
-	wchar_t cmdListLabel[32] = {};
-	wsprintf(cmdListLabel, L"Sandbox pipeline %u", id);
-	currentPipelineBundle.cmdList = DXWrapper::CreateCmdList(cmdListLabel);
+	// No per-pipeline command list; passes are recorded into their Frame's command list (see RecordPass)
 
 	currentPipelineBundle.numComputeShaders = 0;
 	currentPipelineBundle.numGfxShaders = 0;
@@ -124,17 +121,6 @@ void Pipeline::init(bool isDynamic, uint32_t _frameID)
 	numEvents = 0;
 	numEntryTransitions = 0;
 	numExitTransitions = 0;
-
-	pipelineBaked = false;
-
-	if (isDynamic)
-	{
-		dynamicallyBakedPipeline = true;
-	}
-	else
-	{
-		dynamicallyBakedPipeline = false;
-	}
 }
 
 const uint32_t Pipeline::GetBindingIndex(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> handle) const
@@ -800,27 +786,19 @@ void Pipeline::PipelineEvent::IssueToCmdList(DXWrapper::DataHandle<D3D_CMD_LIST>
 	// Raytracing support tba...
 }
 
-void Pipeline::ResetStagingCmds()
+void Pipeline::RecordPass(DXWrapper::DataHandle<D3D_CMD_LIST> frameCmdList, uint32_t* rootConstants, uint32_t numConstants)
 {
-	numEvents = 0;
-}
+	assert(numConstants <= XPlatConstants::maxNumRootConstants);
 
-void Pipeline::BakeCmdList(uint32_t* rootConstants, uint32_t numConstants)
-{
-	// Reset pipeline commandlist before submitting anything
-	// (in-case we're rebaking our command-list in-engine)
-	assert(numConstants < XPlatConstants::maxNumRootConstants);
-	auto cmdList = pipelineData[id].cmdList;
-
-	if (pipelineBaked)
-	{
-		DXWrapper::ResetCmdList(cmdList);
-	}
+	// Each pass binds its own root constants, so re-bind on the first compute/graphics event of every pass
+	gfxSigBound = false;
+	computeSigBound = false;
+	rtSigBound = false;
 
 	// Move this pass's textures into the states it uses them in
-	DXWrapper::InsertTransitions(cmdList, entryTransitions, numEntryTransitions);
+	DXWrapper::InsertTransitions(frameCmdList, entryTransitions, numEntryTransitions);
 
-	// Issue each event we've recorded to the pipeline's internal command-list
+	// Issue each event we've recorded
 	for (uint32_t i = 0; i < numEvents; i++)
 	{
 		// Back-to-back dispatches in one pass usually feed each other (e.g. sort/scan stages), so make each wait on the previous one's UAV writes
@@ -829,45 +807,12 @@ void Pipeline::BakeCmdList(uint32_t* rootConstants, uint32_t numConstants)
 			events[i - 1].GetEvtType() == PipelineEvent::COMPUTE_EXEC;
 		if (dependentDispatch)
 		{
-			DXWrapper::InsertUAVBarrier(cmdList);
+			DXWrapper::InsertUAVBarrier(frameCmdList);
 		}
 
-		events[i].IssueToCmdList(cmdList, rootSig, id, rootConstants, numConstants);
+		events[i].IssueToCmdList(frameCmdList, rootSig, id, rootConstants, numConstants);
 	}
 
-	// Last pass in the frame: return textures to their home states, so the next frame (and any statically-baked pass) starts from a known state
-	DXWrapper::InsertTransitions(cmdList, exitTransitions, numExitTransitions);
-
-	// Close the command-list, now that we've populated it
-	DXWrapper::CloseCmdList(cmdList);
-	pipelineBaked = true;
-
-	// Reset root-sig binding states
-	gfxSigBound = false;
-	computeSigBound = false;
-	rtSigBound = false;
-
-	// After baking command-list, reset pipeline event counter for static cmd-lists
-	// (we want to preserve it for dynamic ones, since they'll be resubmitted with
-	// slightly different parameters every frame)
-	if (!dynamicallyBakedPipeline)
-	{
-		numEvents = 0;
-	}
-}
-
-void Pipeline::SubmitCmdList(bool synchronous, uint32_t* rootConstants, uint32_t numConstants)
-{
-	// Allow baking command-lists immediately before the first frame instead of preparing them on startup (allows for more runtime changess &c before the frame logic is locked in)
-	if (numEvents > 0)
-	{
-		BakeCmdList(rootConstants, numConstants);
-	}
-
-	// Only issue work if a valid command list exists (i.e. the pipeline has been baked down)
-	if (pipelineBaked)
-	{
-		// Submits command-list for API processing, with/out a hidden call to handle API infrastructure stuff (possible copies for resource uploads, etc)
-		DXWrapper::IssueWork(pipelineData[id].cmdList, synchronous, id);
-	}
+	// Last pass in the frame: return textures to their home states, so the next frame starts from a known state
+	DXWrapper::InsertTransitions(frameCmdList, exitTransitions, numExitTransitions);
 }

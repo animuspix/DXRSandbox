@@ -145,7 +145,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 	//////////
 
 	// Initialize frame
-	compute_frame.init({ false, false, true });
+	compute_frame.init();
 	computeConstants = CPUMemory::AllocateSingle<ComputeConstants>();
 
 	// Transforms, when I get around to them -> cbuffer
@@ -421,8 +421,8 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 	computeResourceKeys.numActiveConstants[COMPUTE_LT] = sizeof(ltBindings) / sizeof(uint32_t);
 	computeResourceKeys.numActiveConstants[COMPUTE_BLIT] = sizeof(presentBindings) / sizeof(uint32_t);
 
-	// Bake command-lists
-	compute_frame.BakeCmdLists(computeResourceKeys);
+	// Hand each pass its root constants; the frame's command list is recorded each frame in Submit()
+	compute_frame.SetPassConstants(computeResourceKeys);
 
 	// Hybrid
 	/////////
@@ -478,13 +478,13 @@ void Render::Draw()
 	switch (currMode)
 	{
 	case RENDER_MODE::MODE_COMPUTE:
-		compute_frame.SubmitPipes();
+		compute_frame.Submit();
 		break;
 	case RENDER_MODE::MODE_HYBRID:
-		hybrid_frame.SubmitPipes();
+		hybrid_frame.Submit();
 		break;
 	case RENDER_MODE::MODE_SHADER_TABLES:
-		shader_table_frame.SubmitPipes();
+		shader_table_frame.Submit();
 		break;
 	default:
 		assert(false); // Unsupported mode (spooky, indicates possible memory corruption)

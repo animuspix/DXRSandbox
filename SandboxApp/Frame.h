@@ -131,15 +131,17 @@ private:
 	// Has this frame been resolved into GPU bindings/events?
 	bool finalized = false;
 
-	// Have the pipelines attached to this frame been baked into submittable command-lists?
+	// The frame's command list; all passes are recorded into it, in order, every frame
+	DXWrapper::DataHandle<D3D_CMD_LIST> frameCmdList;
+
+	// Have per-pass root constants been supplied (SetPassConstants)?
 	bool baked = false;
 
-	// Cache resource keys after baking, in case we need them during frame submission
-	// (possible for dynamic pipelines)
+	// Per-pass root constants (descriptor keys), used every time the frame is recorded
 	SortedResourceKeys cachedResourceKeys;
 
 public:
-	void init(std::array<bool, numStages> stageDynamism)
+	void init()
 	{
 		numComputeShaders = 0;
 		numGraphicsShaders = 0;
@@ -153,8 +155,13 @@ public:
 
 		for (uint32_t i = 0; i < numStages; i++)
 		{
-			pipes[i].init(stageDynamism[i], id);
+			pipes[i].init(id);
 		}
+
+		// One command list for the whole frame; every pass is recorded into it (see Submit)
+		wchar_t cmdListLabel[32] = {};
+		wsprintf(cmdListLabel, L"Sandbox frame %u", id);
+		frameCmdList = DXWrapper::CreateCmdList(cmdListLabel);
 
 		// Simple zero-init
 		memset(cachedResourceKeys.constants, 0, sizeof(cachedResourceKeys));
@@ -671,14 +678,9 @@ public:
 		return pipes[0].GetBindingIndex(cbufferHandle);
 	}
 
-	void BakeCmdLists(SortedResourceKeys keys)
+	// Supply each pass's root constants (descriptor keys); call once after Finalize()
+	void SetPassConstants(SortedResourceKeys keys)
 	{
-		for (uint32_t i = 0; i < numStages; i++)
-		{
-			pipes[i].BakeCmdList(keys.constants[i].data(), keys.numActiveConstants[i]);
-		}
-
-		// Cache-off keys, for re-use on submission
 		cachedResourceKeys = keys;
 		baked = true;
 	}
@@ -823,19 +825,32 @@ public:
 		numEventsTotal++;
 	}
 
-	void SubmitPipes(SortedResourceKeys keys)
+	// Record every pass into the frame's command list and submit it (with the background list ahead of it) in one ExecuteCommandLists.
+	// The whole list is re-recorded each frame: the presentation pass targets a different back-buffer every frame anyway,
+	// and recording a handful of passes is far cheaper than juggling baked and re-recorded lists.
+	// Safe to reset here because PresentLastFrame() waits for the GPU at the end of every frame
+	void Submit()
 	{
-		for (int i = 0; i < numStages; i++)
-		{
-			pipes[i].SubmitCmdList(false, keys.constants[i].data(), keys.numActiveConstants[i]); // No back-end implementation for synchronous CLs (besides forced every-frame synchronization implemented in DXWrapper)
-		}
-	}
+		assert(finalized && baked && "Finalize() and SetPassConstants() must run before Submit()");
 
-	void SubmitPipes()
-	{
-		for (int i = 0; i < numStages; i++)
+		DXWrapper::ResetCmdList(frameCmdList);
+
+		for (uint32_t i = 0; i < numStages; i++)
 		{
-			pipes[i].SubmitCmdList(false, cachedResourceKeys.constants[i].data(), cachedResourceKeys.numActiveConstants[i]); // No back-end implementation for synchronous CLs (besides forced every-frame synchronization implemented in DXWrapper)
+			// Passes share one command list now, so nothing implicitly orders one pass's UAV writes before the next pass's reads.
+			// A global UAV barrier between passes covers buffers (which are never transitioned) and UAV textures that stay UAV
+			if (i > 0)
+			{
+				DXWrapper::InsertUAVBarrier(frameCmdList);
+			}
+
+			pipes[i].RecordPass(frameCmdList, cachedResourceKeys.constants[i].data(), cachedResourceKeys.numActiveConstants[i]);
 		}
+
+		DXWrapper::CloseCmdList(frameCmdList);
+
+		// [pipelineID] only feeds IssueWork's render-target/depth clear loop, which is known-broken (it indexes resources with
+		// i * pipelineID) and currently clears nothing; it's due for a rewrite with the resource rework
+		DXWrapper::IssueWork(frameCmdList, false, static_cast<uint8_t>(pipes[0].GetID()));
 	}
 };

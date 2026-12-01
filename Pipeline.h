@@ -87,7 +87,7 @@ class Pipeline
 public:
 	// Pipelines are set-up piecemeal, so constructor intentionally does nothing except generating & saving an ID value to help organize API work
 	Pipeline() {};
-	void init(bool isDynamic, uint32_t frameID); // [frameID] selects the bindless descriptor heap + root signature this pipeline shares with the rest of its frame
+	void init(uint32_t frameID); // [frameID] selects the bindless descriptor heap + root signature this pipeline shares with the rest of its frame
 
 	// Not sure how to implement this one, might be type issues with resources
 	~Pipeline() {};
@@ -246,9 +246,9 @@ public:
 	void ResolveBindings();
 
 	// Pass state tracking (see Frame::ResolvePassTransitions)
-	// List the textures this pass touches and the view it uses each one through. Buffers are left out on purpose: D3D12 decays
-	// buffers back to COMMON at the end of every ExecuteCommandLists, and implicitly promotes them on first use, so a buffer
-	// never needs an explicit transition between passes (each pass is its own ExecuteCommandLists here)
+	// List the textures this pass touches and the view it uses each one through. Buffers are left out on purpose: structured
+	// buffers are only ever used as UAVs, so passes need a UAV barrier between them (Frame::Submit adds one) but never a transition.
+	// Between frames, D3D12 decays buffers to COMMON after ExecuteCommandLists and implicitly promotes them on first use
 	uint32_t CollectTextureAccesses(DXWrapper::PassAccess* out) const;
 
 	// Transitions recorded at the start of the pass, and (last pass only) at its end to return resources to their home states
@@ -278,16 +278,11 @@ public:
 	void AppendComputeExec(PipelineObjectHandle<PIPELINE_OBJ_TYPES::SHADER> shader);
 	void AppendGFX_Exec(PipelineObjectHandle<PIPELINE_OBJ_TYPES::SHADER> shader);
 
-	// If we're using a dynamically-baked pipeline to support multibuffering, we generally want to keep the same actual commands each time
-	// (and defer buffer handling to the API implementation layer). But we might want to use dynamic baking to better handle fine-grained 
-	// settings changes, and in that case it can be useful to clear our command backlog while still re-baking every frame
-	// That's what this function supports - re-setting numEvents to zero, without requiring the current pipeline to be statically-baked
-	void ResetStagingCmds();
+	// Record this pass into its frame's command list: entry transitions, then each event (with UAV barriers between
+	// back-to-back dispatches), then exit transitions. The Frame owns the command list and re-records every pass each frame
+	void RecordPass(DXWrapper::DataHandle<D3D_CMD_LIST> frameCmdList, uint32_t* rootConstants, uint32_t numConstants);
 
-	// Bake/submit work associated with this pipeline
-	// (if an un-baked command list is submitted, it will be baked just before it passes to the API)
-	void BakeCmdList(uint32_t* rootConstants, uint32_t numConstants); // Bakes our scheduler down to an API command-list for submission (through ExecuteCommandLists() on DX12)
-	void SubmitCmdList(bool synchronous, uint32_t* rootConstants, uint32_t numConstants); // "synchronous" indicates whether the API should wait after this cmd-list is submitted, in case a later pipeline depends on some of the work it performed
+	uint32_t GetID() const { return id; }
 
 private:
 	PipelineDependency* dependencies = nullptr;
@@ -363,16 +358,6 @@ private:
 	static constexpr uint32_t maxPipelineDepth = 32;
 	PipelineEvent events[maxPipelineDepth];
 	uint32_t numEvents = 0;
-
-	// Setting to record whether a pipeline has been baked or not, to decide whether (or not) to reset cmdlists before baking
-	// (commandlists start open, and resetting an open cmdlist makes the debug layer unhappy)
-	// Per-object (to avoid global messiness during setup)
-	bool pipelineBaked = false;
-
-	// Whether or not the pipeline is re-baked every frame - necessary for apps with extremely dynamic settings, and for any pipeline
-	// which writes to the back-buffer (since we have to re-bake with a different target buffer & PSO every frame, unless we want to
-	// do blits and use twice as much bandwidth + do single-buffering with extra steps)
-	bool dynamicallyBakedPipeline = false;
 
 	// Pipeline ID, generated at construction
 	uint32_t id = 0;
