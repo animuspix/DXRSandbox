@@ -798,15 +798,20 @@ static void InitFrameDescriptorDomain(FrameDescriptorDomain& domain)
 }
 
 // Find the frame's descriptor for (resource, view), or reserve a new slot for it.
-// Returns the slot index (what shaders pass to ResourceDescriptorHeap[]); [needsView] is set when the caller must create the view
-static uint32_t AcquireDescriptorSlot(FrameDescriptorDomain& domain, uint64_t resrcNdx, BINDLESS_VIEW_KIND kind, bool& needsView)
+// [slot] is what shaders pass to ResourceDescriptorHeap[]; [isNew] means nothing has been written there yet, so the caller must create the view
+struct DescriptorSlot
+{
+	uint32_t slot;
+	bool isNew;
+};
+
+static DescriptorSlot AcquireDescriptorSlot(FrameDescriptorDomain& domain, uint64_t resrcNdx, BINDLESS_VIEW_KIND kind)
 {
 	for (uint32_t i = 0; i < domain.numDescriptors; i++)
 	{
 		if (domain.slots[i].resrcNdx == resrcNdx && domain.slots[i].kind == kind)
 		{
-			needsView = false;
-			return i;
+			return { i, false }; // Already viewed by an earlier stage in this frame
 		}
 	}
 
@@ -814,8 +819,7 @@ static uint32_t AcquireDescriptorSlot(FrameDescriptorDomain& domain, uint64_t re
 	const uint32_t slot = domain.numDescriptors;
 	domain.slots[slot] = { resrcNdx, kind };
 	domain.numDescriptors++;
-	needsView = true;
-	return slot;
+	return { slot, true };
 }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE DescriptorSlotCPUHandle(const FrameDescriptorDomain& domain, uint32_t slot)
@@ -843,14 +847,13 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 		metadata.numResources++;
 	};
 
-	bool needsView = false;
-
 	// Constant buffer (one per frame, shared by every stage, so it ends up with one descriptor)
 	if (bindList.cbufferEnabled)
 	{
 		const uint64_t ndx = bindList.cbuffer.index;
-		const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::CBV, needsView);
-		if (needsView)
+		const DescriptorSlot d = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::CBV);
+		const uint32_t slot = d.slot;
+		if (d.isNew)
 		{
 			D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
 			cbvDesc.BufferLocation = GetGPUAddress(bindList.cbuffer);
@@ -870,8 +873,9 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 		if (binding == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_RW)
 		{
 			const uint64_t ndx = bindList.rwTextures[rwTextureCounter].index;
-			const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::UAV, needsView);
-			if (needsView)
+			const DescriptorSlot d = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::UAV);
+			const uint32_t slot = d.slot;
+			if (d.isNew)
 			{
 				D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
 				uavDesc.Format = textureFmts[ndx];
@@ -886,8 +890,9 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 		else if (binding == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::STRUCTBUFFER)
 		{
 			const uint64_t ndx = bindList.structbuffers[structBufferCounter].index;
-			const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::UAV, needsView);
-			if (needsView)
+			const DescriptorSlot d = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::UAV);
+			const uint32_t slot = d.slot;
+			if (d.isNew)
 			{
 				D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
 				uavDesc.Format = DXGI_FORMAT_UNKNOWN;
@@ -905,8 +910,9 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 		else if (binding == ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_SAMPLED)
 		{
 			const uint64_t ndx = bindList.readOnlyTextures[readOnlyTextureCounter].index;
-			const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::SRV, needsView);
-			if (needsView)
+			const DescriptorSlot d = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::SRV);
+			const uint32_t slot = d.slot;
+			if (d.isNew)
 			{
 				D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 				srvDesc.Format = textureFmts[ndx];
@@ -927,8 +933,9 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 	if (bindList.tlasEnabled)
 	{
 		const uint64_t ndx = bindList.topLevelAS.index;
-		const uint32_t slot = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::SRV, needsView);
-		if (needsView)
+		const DescriptorSlot d = AcquireDescriptorSlot(domain, ndx, BINDLESS_VIEW_KIND::SRV);
+		const uint32_t slot = d.slot;
+		if (d.isNew)
 		{
 			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 			srvDesc.Format = DXGI_FORMAT_UNKNOWN;
@@ -1305,8 +1312,18 @@ struct LoadedShaderBytecode
 		std::string str = "../shaders/";
 		str += fname;
 		auto path = std::filesystem::absolute(str);
-		uint32_t pathSize = static_cast<uint32_t>(std::filesystem::file_size(path)); // Shaders are probably smaller than 4GB
-		assert(pathSize > 0); // If zero path size, file is empty or doesn't exist
+
+		// file_size() throws on a missing file, which surfaces as an unhelpful crash inside <filesystem>; report the path instead
+		std::error_code err;
+		const uintmax_t fileSize = std::filesystem::file_size(path, err);
+		if (err || fileSize == 0)
+		{
+			std::string msg = "Missing or empty shader bytecode: " + path.string() + "\n(run shaderBuild.ps1 from the repo root)\n";
+			OutputDebugStringA(msg.c_str());
+			printf("%s", msg.c_str());
+			assert(false && "Missing or empty shader bytecode, see the debug output for the path");
+		}
+		uint32_t pathSize = static_cast<uint32_t>(fileSize); // Shaders are probably smaller than 4GB
 
 		// Load shader
 		data = CPUMemory::AllocateArray<char>(pathSize); // Disordered alloc/de-alloc, better to use in-built memory management (should really improve my cpu allocator)

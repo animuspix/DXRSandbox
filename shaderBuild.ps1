@@ -7,6 +7,9 @@ $raytracingDirNdx = 2;
 
 $extensions = ".cso", (".pso", ".vso"), ".rtso"
 
+# Git doesn't track empty folders, so a fresh clone has no PDB folder for dxc -Fd to write into
+New-Item -ItemType Directory -Force -Path "Shaders\PDBs" | Out-Null
+
 $vsoPath = ""
 $psoPath = ""
 
