@@ -624,12 +624,18 @@ void DXWrapper::Deinit()
 	WaitForGPUIdle();
 
 	// Release resources
-	for (uint32_t i = 0; i < XPlatConstants::maxNumPipelines; i++)
+	// Every slot, not just [numResources] per pipeline: GenerateAccelStructForGeometry sets numResources to an absolute index (a stage 2 fix),
+	// so counting per pipeline can miss resources. Resetting an empty ComPtr is a no-op
+	for (D3DResource& resource : resources)
 	{
-		for (uint32_t j = 0; j < numResources[i]; j++)
-		{
-			resources[(i * XPlatConstants::maxResourcesPerPipeline) + j].resrc.Reset();
-		}
+		resource.resrc.Reset();
+	}
+
+	// Any upload events that were never recorded
+	for (BufferUploadEvent& event : bufferUploadEvents)
+	{
+		event.dstResrc.Reset();
+		event.srcResrc.Reset();
 	}
 
 	// Release per-frame descriptor heaps + root signatures
@@ -707,6 +713,17 @@ void DXWrapper::Deinit()
 	frameFence.Reset();
 	CloseHandle(frameFenceEvent);
 	frameFenceEvent = nullptr;
+
+#ifdef _DEBUG
+	// Anything still alive now is a leak. Report it while the device still exists, so the debug layer can print object types and
+	// debug names (SetName) instead of the bare addresses it prints at process exit. With nothing leaked, only the device itself shows up
+	ComPtr<ID3D12DebugDevice> debugDevice = nullptr;
+	if (SUCCEEDED(device.As(&debugDevice)))
+	{
+		debugDevice->ReportLiveDeviceObjects(D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL);
+	}
+	debugDevice.Reset();
+#endif
 	debugLayer.Reset();
 	device.Reset();
 }
@@ -1778,10 +1795,10 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateGraphicsPSO(const char* precom
 			psoDesc.NumRenderTargets = 1;
 			psoDesc.RTVFormats[0] = swapChainFmt;
 
-			ID3D12Resource* swapTexPtr = nullptr;
-			swapChain->GetBuffer(pso_ndx, IID_PPV_ARGS(&swapTexPtr));
+			ComPtr<ID3D12Resource> swapTex = nullptr; // GetBuffer AddRefs; a raw pointer here kept both back-buffers (and the swap chain) alive past Deinit
+			swapChain->GetBuffer(pso_ndx, IID_PPV_ARGS(&swapTex));
 
-			GenerateRenderTargetView(swapTexPtr, pipelineID, psoDesc.RTVFormats[0]);
+			GenerateRenderTargetView(swapTex, pipelineID, psoDesc.RTVFormats[0]);
 
 			writesToBackBuffer[pipelineID] = true;
 		}
@@ -2738,8 +2755,13 @@ static void RecordPendingUploads()
 {
 	for (uint32_t i = 0; i < numBufferUploadEvents; i++)
 	{
-		BufferUploadEvent event = bufferUploadEvents[i];
+		BufferUploadEvent& event = bufferUploadEvents[i];
 		bgCmdList->CopyBufferRegion(event.dstResrc.Get(), 0, event.srcResrc.Get(), 0, event.resrcFootprint);
+
+		// Drop the event's references once the copy is recorded; they used to stay here for the app's lifetime, keeping every
+		// upload staging buffer alive past its frame version (the version's tmpResrcPool owns them until the GPU is done)
+		event.dstResrc.Reset();
+		event.srcResrc.Reset();
 	}
 
 	for (uint32_t i = 0; i < numTextureUploadEvents; i++)
