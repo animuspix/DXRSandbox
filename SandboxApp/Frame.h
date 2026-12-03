@@ -689,7 +689,7 @@ public:
 	{
 		// Frame compute buffer is bound to all pipelines (as a persistent resource), simple & direct to pull the reference here from the first frame,
 		// since that's where it would have first been registered (Finalize() traverses frame pipes/passes in order)
-		pipes[0].DecodeCBufferHandle(cbufferHandle)->UpdateData(bytes);
+		pipes[0].UpdateCBufferData(bytes);
 	}
 
 	frameTypes::ShaderHandle<id> RegisterComputeShader(uint32_t stage, const char* name, uint32_t dispatchX, uint32_t dispatchY, uint32_t dispatchZ)

@@ -1,28 +1,45 @@
 #include "Pipeline.h"
+#include "ResourceTraits.h"
 #include "CPUMemory.h"
 #include <algorithm>
 
 // Pipeline counter to automate ID generation; saves users the work of creating & managing those numbers themselves
 static uint32_t idGenerator = 0;
 
+// A pass's view of a resource
+struct ResourceView
+{
+	uint64_t resrcNdx = 0; // DXWrapper resource index
+	ResourceViews view = ResourceViews::NUM_VARIANTS; // How this pass uses the resource
+	ResourceViews createdAs = ResourceViews::NUM_VARIANTS; // The view the resource was created with (its home view)
+	uint32_t permissionBits = 0; // The access permissions it was created with (GPU_RESRC_ACCESS_PERMISSIONS_*)
+	uint32_t bindingIndex = 0xffffffff; // Slot in the frame's bindless heap, set by ResolveBindings()
+};
+
+template<D3D_OBJ_FMT fmt>
+static DXWrapper::DataHandle<fmt> MakeHandle(uint64_t resrcNdx)
+{
+	DXWrapper::DataHandle<fmt> h;
+	h.index = resrcNdx;
+	return h;
+}
+
 struct PipelineObjectBundle
 {
-	// Resources & composed root signature
-	// Descriptor heaps can theoretically be filled by just one resource type (like 32 structbuffers), so size each registry to the total resource count (maxResourcesPerPipeline)
-	GPUResource<ResourceViews::CBUFFER> cbuffer;
-	uint32_t cbufferBindingIndex;
+	// Bindable resources, as views
+	// A pass doesn't own copies of its resources any more, just a View of each: which resource, how this pass uses it, and its
+	// descriptor slot once bindings are resolved. Sharing a resource with another pass copies the View, never the resource.
+	// Descriptor heaps can theoretically be filled by just one resource type (like 32 structbuffers), so size each list to maxResourcesPerPipeline
+	ResourceView cbuffer;
 	bool cbufferRegistered = false;
 
-	GPUResource<ResourceViews::STRUCTBUFFER_RW> structbuffers[XPlatConstants::maxResourcesPerPipeline];
-	uint32_t structbufferBindingIndices[XPlatConstants::maxResourcesPerPipeline];
+	ResourceView structbuffers[XPlatConstants::maxResourcesPerPipeline];
 	uint32_t numStructBuffers = 0;
 
-	GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING> texturesReadOnly[XPlatConstants::maxResourcesPerPipeline];
-	uint32_t readOnlyTextureBindingIndices[XPlatConstants::maxResourcesPerPipeline];
+	ResourceView texturesReadOnly[XPlatConstants::maxResourcesPerPipeline];
 	uint32_t numTexturesReadOnly = 0;
 
-	GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE> texturesRW[XPlatConstants::maxResourcesPerPipeline];
-	uint32_t rwTextureBindingIndices[XPlatConstants::maxResourcesPerPipeline];
+	ResourceView texturesRW[XPlatConstants::maxResourcesPerPipeline];
 	uint32_t numTexturesRW = 0;
 
 private:
@@ -49,9 +66,11 @@ public:
 	uint32_t asBindingIndex;
 	bool asRegistered = false;
 
-	GPUResource<ResourceViews::TEXTURE_RENDER_TARGET> renderTargets[XPlatConstants::maxNumRenderTargetsPerPipeline()];
+	ResourceView renderTargets[XPlatConstants::maxNumRenderTargetsPerPipeline()];
 	uint32_t numRenderTargets = 0;
 
+	// Pass-local resources (not shareable): depth-stencil, vertex/index buffers and acceleration structures carry per-pipeline
+	// state (DSV/IA views, input layouts), so these stay as full GPUResources owned by the pass that registered them
 	GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL> depthStencilTex;
 	bool depthStencilTexRegistered = false;
 
@@ -123,48 +142,126 @@ void Pipeline::init(uint32_t _frameID)
 	numExitTransitions = 0;
 }
 
+// Find the view a resource handle refers to, in the pass that issued the handle
+static ResourceView& LookupView(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> handle)
+{
+	PipelineObjectBundle& bundle = pipelineData[handle.srcPipelineID];
+	switch (handle.objFmt)
+	{
+	case ResourceViews::CBUFFER:
+		assert(bundle.cbufferRegistered);
+		return bundle.cbuffer;
+	case ResourceViews::STRUCTBUFFER_RW:
+		assert(handle.index < bundle.numStructBuffers);
+		return bundle.structbuffers[handle.index];
+	case ResourceViews::TEXTURE_DIRECT_WRITE:
+		assert(handle.index < bundle.numTexturesRW);
+		return bundle.texturesRW[handle.index];
+	case ResourceViews::TEXTURE_SUPPORTS_SAMPLING:
+		assert(handle.index < bundle.numTexturesReadOnly);
+		return bundle.texturesReadOnly[handle.index];
+	case ResourceViews::TEXTURE_RENDER_TARGET:
+		assert(handle.index < bundle.numRenderTargets);
+		return bundle.renderTargets[handle.index];
+	default:
+		assert(false && "Only cbuffers, structbuffers and color textures are tracked as views");
+		return bundle.cbuffer;
+	}
+}
+
+static bool IsTextureView(ResourceViews view)
+{
+	return view == ResourceViews::TEXTURE_DIRECT_WRITE || view == ResourceViews::TEXTURE_SUPPORTS_SAMPLING ||
+		view == ResourceViews::TEXTURE_RENDER_TARGET || view == ResourceViews::TEXTURE_DEPTH_STENCIL;
+}
+
+// Whether a texture created with [permissionBits] may be used through [view]
+static bool ViewAllowedByPermissions(ResourceViews view, uint32_t permissionBits)
+{
+	switch (view)
+	{
+	case ResourceViews::TEXTURE_DIRECT_WRITE:
+		return (permissionBits & TEXTURE_ACCESS_DIRECT_WRITES) != 0;
+	case ResourceViews::TEXTURE_SUPPORTS_SAMPLING:
+		return (permissionBits & TEXTURE_ACCESS_DIRECT_READS) != 0;
+	case ResourceViews::TEXTURE_RENDER_TARGET:
+		return (permissionBits & TEXTURE_ACCESS_AS_RENDER_TARGET) != 0;
+	case ResourceViews::TEXTURE_DEPTH_STENCIL:
+		return (permissionBits & TEXTURE_ACCESS_AS_DEPTH_STENCIL) != 0;
+	default:
+		return true;
+	}
+}
+
+// Create a resource through GPUResource (which picks the right DXWrapper::Generate* call) and keep only a view of it
+template<ResourceViews view>
+static ResourceView CreateResourceView(typename GPUResource<view>::resrc_desc desc, typename ResourceTraits<view>::Permissions permissions, uint32_t pipelineID)
+{
+	GPUResource<view> resource;
+	resource.InitFromScratch(desc, permissions, pipelineID);
+
+	ResourceView v;
+	v.resrcNdx = resource.GetResrcHandle().index;
+	v.view = view;
+	v.createdAs = view;
+	v.permissionBits = permissions.GetBitSet();
+	v.bindingIndex = 0xffffffff;
+	return v;
+}
+
+// Reuse another pass's resource in [pipelineID] through [dstView]. Only textures may change view, and only to views their
+// permissions allow. Barriers are resolved later, per pass (Frame::ResolvePassTransitions)
+static ResourceView ShareResourceView(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> srcHandle, ResourceViews dstView, uint32_t pipelineID)
+{
+	const ResourceView src = LookupView(srcHandle);
+
+	if (!IsTextureView(src.createdAs))
+	{
+		assert(dstView == src.view && "Only textures can be shared under a different view");
+	}
+	else
+	{
+		assert(ViewAllowedByPermissions(dstView, src.permissionBits) && "Texture shared under a view its permissions don't allow");
+	}
+
+	if (dstView != src.view)
+	{
+		DXWrapper::PrepareSharedView(dstView, MakeHandle<D3D_TEXTURE>(src.resrcNdx), static_cast<uint8_t>(pipelineID)); // RTV/DSV creation, if needed
+	}
+
+	ResourceView v = src;
+	v.view = dstView;
+	v.bindingIndex = 0xffffffff;
+	return v;
+}
+
 const uint32_t Pipeline::GetBindingIndex(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> handle) const
 {
 	assert(resolvedRootSig); // Resource bindings can't be retrived before they've been generated & resolved (see ResolveBindings())
 
-	auto currBundle = pipelineData[id];
-
-	if (handle.objFmt == ResourceViews::CBUFFER)
+	switch (handle.objFmt)
 	{
-		assert(currBundle.cbufferRegistered);
-		assert(handle.index == currBundle.cbuffer.GetResrcHandle().index);
-		return currBundle.cbufferBindingIndex;
+	case ResourceViews::CBUFFER:
+	case ResourceViews::STRUCTBUFFER_RW:
+	case ResourceViews::TEXTURE_DIRECT_WRITE:
+	case ResourceViews::TEXTURE_SUPPORTS_SAMPLING:
+		return LookupView(handle).bindingIndex;
+	case ResourceViews::RT_ACCEL_STRUCTURE:
+		assert(pipelineData[id].asRegistered);
+		return pipelineData[id].asBindingIndex;
+	default:
+		// Other resources (vbuffer, ibuffer, RTV, DSV) are strictly bound through the input assembler/output merger;
+		// it's possible to justify an interpretation of "binding indices" for them, but it wouldn't mean the same thing
+		// as the concept does for bindless textures & buffers
+		return 0xffffffff; // Placeholder/error code
 	}
+}
 
-	if (handle.objFmt == ResourceViews::STRUCTBUFFER_RW)
-	{
-		assert(handle.index < currBundle.numStructBuffers);
-		return currBundle.structbufferBindingIndices[handle.index];
-	}
-
-	if (handle.objFmt == ResourceViews::TEXTURE_SUPPORTS_SAMPLING)
-	{
-		assert(handle.index < currBundle.numTexturesReadOnly);
-		return currBundle.readOnlyTextureBindingIndices[handle.index];
-	}
-
-	if (handle.objFmt == ResourceViews::TEXTURE_DIRECT_WRITE)
-	{
-		assert(handle.index < currBundle.numTexturesRW);
-		return currBundle.rwTextureBindingIndices[handle.index];
-	}
-
-	if (handle.objFmt == ResourceViews::RT_ACCEL_STRUCTURE)
-	{
-		assert(currBundle.asRegistered);
-		assert(handle.index == currBundle.pipelineAS.GetResrcHandle().second.index);
-		return currBundle.asBindingIndex;
-	}
-
-	// Other resources (vbuffer, ibuffer, RTV, DSV) are strictly bound through the input assembler;
-	// it's possible to justify an interpretation of "binding indices" for them, but it wouldn't mean the same thing
-	// as the concept does for generic textures & buffers
-	return 0xffffffff; // Placeholder/error code
+void Pipeline::UpdateCBufferData(CPUMemory::ByteSpan bytes)
+{
+	PipelineObjectBundle& currBundle = pipelineData[id];
+	assert(currBundle.cbufferRegistered);
+	DXWrapper::UpdateResrcData(MakeHandle<D3D_CBUFFER>(currBundle.cbuffer.resrcNdx), bytes);
 }
 
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterCBuffer(GPUResource<ResourceViews::CBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings)
@@ -172,9 +269,8 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterCBuffer(GPURes
 	PipelineObjectBundle& currBundle = pipelineData[id];
 	assert(!currBundle.cbufferRegistered);
 
+	currBundle.cbuffer = CreateResourceView<ResourceViews::CBUFFER>(desc, accessSettings, id);
 	currBundle.cbufferRegistered = true;
-	currBundle.cbuffer = GPUResource<ResourceViews::CBUFFER>();
-	currBundle.cbuffer.InitFromScratch(desc, accessSettings, id);
 	return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(0, ResourceViews::CBUFFER, id);
 }
 
@@ -182,9 +278,7 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterStructBuffer(G
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
 
-	currBundle.structbuffers[currBundle.numStructBuffers] = GPUResource<ResourceViews::STRUCTBUFFER_RW>();
-	currBundle.structbuffers[currBundle.numStructBuffers].InitFromScratch(desc, accessSettings, id);
-
+	currBundle.structbuffers[currBundle.numStructBuffers] = CreateResourceView<ResourceViews::STRUCTBUFFER_RW>(desc, accessSettings, id);
 	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numStructBuffers, ResourceViews::STRUCTBUFFER_RW, id);
 	currBundle.UpdateBindingOrder(DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::STRUCTBUFFER);
 	currBundle.numStructBuffers++;
@@ -196,9 +290,7 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterTextureDirectW
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
 
-	currBundle.texturesRW[currBundle.numTexturesRW] = GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE>();
-	currBundle.texturesRW[currBundle.numTexturesRW].InitFromScratch(desc, accessSettings, id);
-
+	currBundle.texturesRW[currBundle.numTexturesRW] = CreateResourceView<ResourceViews::TEXTURE_DIRECT_WRITE>(desc, accessSettings, id);
 	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numTexturesRW, ResourceViews::TEXTURE_DIRECT_WRITE, id);
 	currBundle.UpdateBindingOrder(DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_RW);
 	currBundle.numTexturesRW++;
@@ -210,9 +302,7 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterTextureSamplea
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
 
-	currBundle.texturesReadOnly[currBundle.numTexturesReadOnly] = GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>();
-	currBundle.texturesReadOnly[currBundle.numTexturesReadOnly].InitFromScratch(desc, accessSettings, id);
-
+	currBundle.texturesReadOnly[currBundle.numTexturesReadOnly] = CreateResourceView<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>(desc, accessSettings, id);
 	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numTexturesReadOnly, ResourceViews::TEXTURE_SUPPORTS_SAMPLING, id);
 	currBundle.UpdateBindingOrder(DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_SAMPLED);
 	currBundle.numTexturesReadOnly++;
@@ -223,10 +313,9 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterTextureSamplea
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterRenderTarget(GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>::resrc_desc desc, GPUResrcPermSetTextures accessSettings)
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
+	assert(currBundle.numRenderTargets < XPlatConstants::maxNumRenderTargetsPerPipeline());
 
-	currBundle.renderTargets[currBundle.numRenderTargets] = GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>();
-	currBundle.renderTargets[currBundle.numRenderTargets].InitFromScratch(desc, accessSettings, id);
-
+	currBundle.renderTargets[currBundle.numRenderTargets] = CreateResourceView<ResourceViews::TEXTURE_RENDER_TARGET>(desc, accessSettings, id);
 	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numRenderTargets, ResourceViews::TEXTURE_RENDER_TARGET, id);
 	currBundle.numRenderTargets++;
 
@@ -288,71 +377,22 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterAccelerationSt
 	return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(0, ResourceViews::RT_ACCEL_STRUCTURE, id);
 }
 
-template<ResourceViews dstVariant>
-PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterSharedResrc(GPUResource<dstVariant>& dst, PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> srcHandle, uint8_t callingPipeID, uint32_t handleOffset)
-{
-	switch (srcHandle.objFmt)
-	{
-	case ResourceViews::CBUFFER:
-		assert(dstVariant == ResourceViews::CBUFFER || dstVariant == ResourceViews::STRUCTBUFFER_RW || dstVariant == ResourceViews::VBUFFER);
-		dst.InitFromSharedResrc(Pipeline::DecodeCBufferHandle(srcHandle), callingPipeID);
-		break;
-
-	case ResourceViews::VBUFFER:
-		assert(dstVariant == ResourceViews::VBUFFER || dstVariant == ResourceViews::STRUCTBUFFER_RW || dstVariant == ResourceViews::CBUFFER);
-		dst.InitFromSharedResrc(Pipeline::DecodeVBufferHandle(srcHandle), callingPipeID);
-		break;
-
-	case ResourceViews::IBUFFER:
-		assert(dstVariant == ResourceViews::IBUFFER || dstVariant == ResourceViews::CBUFFER);
-		dst.InitFromSharedResrc(Pipeline::DecodeIBufferHandle(srcHandle), callingPipeID);
-		break;
-
-	case ResourceViews::STRUCTBUFFER_RW:
-		assert(dstVariant == ResourceViews::STRUCTBUFFER_RW || dstVariant == ResourceViews::CBUFFER || dstVariant == ResourceViews::VBUFFER);
-		dst.InitFromSharedResrc(Pipeline::DecodeStructBufferHandle(srcHandle), callingPipeID);
-		break;
-
-	case ResourceViews::TEXTURE_DIRECT_WRITE:
-		assert(dstVariant == ResourceViews::TEXTURE_SUPPORTS_SAMPLING || dstVariant == ResourceViews::TEXTURE_RENDER_TARGET || dstVariant == ResourceViews::TEXTURE_DEPTH_STENCIL || dstVariant == ResourceViews::TEXTURE_DIRECT_WRITE);
-		dst.InitFromSharedResrc(Pipeline::DecodeRWTextureHandle(srcHandle), callingPipeID);
-		break;
-
-	case ResourceViews::TEXTURE_SUPPORTS_SAMPLING:
-		assert(dstVariant == ResourceViews::TEXTURE_SUPPORTS_SAMPLING || dstVariant == ResourceViews::TEXTURE_DIRECT_WRITE);
-		dst.InitFromSharedResrc(Pipeline::DecodeReadOnlyTextureHandle(srcHandle), callingPipeID);
-		break;
-
-	case ResourceViews::TEXTURE_RENDER_TARGET:
-		assert(dstVariant == ResourceViews::TEXTURE_DIRECT_WRITE || dstVariant == ResourceViews::TEXTURE_SUPPORTS_SAMPLING || dstVariant == ResourceViews::TEXTURE_RENDER_TARGET);
-		dst.InitFromSharedResrc(Pipeline::DecodeRenderTargetHandle(srcHandle), callingPipeID);
-		break;
-
-	case ResourceViews::TEXTURE_DEPTH_STENCIL:
-		assert(dstVariant == ResourceViews::TEXTURE_SUPPORTS_SAMPLING || dstVariant == ResourceViews::TEXTURE_DIRECT_WRITE || dstVariant == ResourceViews::TEXTURE_DEPTH_STENCIL);
-		dst.InitFromSharedResrc(Pipeline::DecodeDepthTexHandle(srcHandle), callingPipeID);
-		break;
-
-	case ResourceViews::RT_ACCEL_STRUCTURE:
-		assert(dstVariant == ResourceViews::RT_ACCEL_STRUCTURE);
-		dst.InitFromSharedResrc(Pipeline::DecodeAccelStructHandle(srcHandle), callingPipeID);
-		break;
-	}
-	return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(handleOffset, dstVariant, callingPipeID);
-}
-
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterCBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedCBufferHandle)
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
+	assert(!currBundle.cbufferRegistered);
+
+	currBundle.cbuffer = ShareResourceView(sharedCBufferHandle, ResourceViews::CBUFFER, id);
 	currBundle.cbufferRegistered = true;
-	return RegisterSharedResrc<ResourceViews::CBUFFER>(currBundle.cbuffer, sharedCBufferHandle, id, 0);
+	return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(0, ResourceViews::CBUFFER, id);
 }
 
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterStructBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedStructBufferHandle)
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
 
-	auto handle = RegisterSharedResrc<ResourceViews::STRUCTBUFFER_RW>(currBundle.structbuffers[currBundle.numStructBuffers], sharedStructBufferHandle, id, currBundle.numStructBuffers);
+	currBundle.structbuffers[currBundle.numStructBuffers] = ShareResourceView(sharedStructBufferHandle, ResourceViews::STRUCTBUFFER_RW, id);
+	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numStructBuffers, ResourceViews::STRUCTBUFFER_RW, id);
 	currBundle.UpdateBindingOrder(DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::STRUCTBUFFER);
 	currBundle.numStructBuffers++;
 
@@ -363,7 +403,8 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterTextureSamplea
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
 
-	auto handle = RegisterSharedResrc<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>(currBundle.texturesReadOnly[currBundle.numTexturesReadOnly], sharedSampleableTextureHandle, id, currBundle.numTexturesReadOnly);
+	currBundle.texturesReadOnly[currBundle.numTexturesReadOnly] = ShareResourceView(sharedSampleableTextureHandle, ResourceViews::TEXTURE_SUPPORTS_SAMPLING, id);
+	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numTexturesReadOnly, ResourceViews::TEXTURE_SUPPORTS_SAMPLING, id);
 	currBundle.UpdateBindingOrder(DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_SAMPLED);
 	currBundle.numTexturesReadOnly++;
 
@@ -374,7 +415,8 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterTextureDirectW
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
 
-	auto handle = RegisterSharedResrc<ResourceViews::TEXTURE_DIRECT_WRITE>(currBundle.texturesRW[currBundle.numTexturesRW], sharedDirectWriteTextureHandle, id, currBundle.numTexturesRW);
+	currBundle.texturesRW[currBundle.numTexturesRW] = ShareResourceView(sharedDirectWriteTextureHandle, ResourceViews::TEXTURE_DIRECT_WRITE, id);
+	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numTexturesRW, ResourceViews::TEXTURE_DIRECT_WRITE, id);
 	currBundle.UpdateBindingOrder(DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_RW);
 	currBundle.numTexturesRW++;
 
@@ -384,8 +426,10 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterTextureDirectW
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterRenderTarget(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedRenderTargetHandle)
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
+	assert(currBundle.numRenderTargets < XPlatConstants::maxNumRenderTargetsPerPipeline());
 
-	auto handle = RegisterSharedResrc<ResourceViews::TEXTURE_RENDER_TARGET>(currBundle.renderTargets[currBundle.numRenderTargets], sharedRenderTargetHandle, id, currBundle.numRenderTargets);
+	currBundle.renderTargets[currBundle.numRenderTargets] = ShareResourceView(sharedRenderTargetHandle, ResourceViews::TEXTURE_RENDER_TARGET, id);
+	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numRenderTargets, ResourceViews::TEXTURE_RENDER_TARGET, id);
 	currBundle.numRenderTargets++;
 
 	return handle;
@@ -393,68 +437,15 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterRenderTarget(P
 
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterVBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedVbufferHandle)
 {
-	PipelineObjectBundle& currBundle = pipelineData[id];
-	return RegisterSharedResrc<ResourceViews::VBUFFER>(currBundle.vbuffer, sharedVbufferHandle, id, 0);
+	// This used to copy the GPUResource, but the destination pass never got the input-assembler view or input layout it needs
+	assert(false && "Sharing vertex buffers across passes is unsupported; their input-assembler views and layouts are per-pass");
+	return {};
 }
 
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterIBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedIbufferHandle)
 {
-	PipelineObjectBundle& currBundle = pipelineData[id];
-	return RegisterSharedResrc<ResourceViews::IBUFFER>(currBundle.ibuffer, sharedIbufferHandle, id, 0);
-}
-
-GPUResource<ResourceViews::CBUFFER>* Pipeline::DecodeCBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> cbufferHandle)
-{
-	assert(cbufferHandle.objFmt == ResourceViews::CBUFFER);
-	return &pipelineData[cbufferHandle.srcPipelineID].cbuffer;
-}
-
-GPUResource<ResourceViews::STRUCTBUFFER_RW>* Pipeline::DecodeStructBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> structbufferHandle)
-{
-	assert(structbufferHandle.objFmt == ResourceViews::STRUCTBUFFER_RW);
-	return &pipelineData[structbufferHandle.srcPipelineID].structbuffers[structbufferHandle.index];
-}
-
-GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>* Pipeline::DecodeReadOnlyTextureHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> readOnlyTextureHandle)
-{
-	assert(readOnlyTextureHandle.objFmt == ResourceViews::TEXTURE_SUPPORTS_SAMPLING);
-	return &pipelineData[readOnlyTextureHandle.srcPipelineID].texturesReadOnly[readOnlyTextureHandle.index];
-}
-
-GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE>* Pipeline::DecodeRWTextureHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> rwTextureHandle)
-{
-	assert(rwTextureHandle.objFmt == ResourceViews::TEXTURE_DIRECT_WRITE);
-	return &pipelineData[rwTextureHandle.srcPipelineID].texturesRW[rwTextureHandle.index];
-}
-
-GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>* Pipeline::DecodeRenderTargetHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> renderTargetHandle)
-{
-	assert(renderTargetHandle.objFmt == ResourceViews::TEXTURE_RENDER_TARGET);
-	return &pipelineData[renderTargetHandle.srcPipelineID].renderTargets[renderTargetHandle.index];
-}
-
-GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL>* Pipeline::DecodeDepthTexHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> depthTexHandle)
-{
-	assert(depthTexHandle.objFmt == ResourceViews::TEXTURE_DEPTH_STENCIL);
-	return &pipelineData[depthTexHandle.srcPipelineID].depthStencilTex;
-}
-
-GPUResource<ResourceViews::VBUFFER>* Pipeline::DecodeVBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> vbufferHandle)
-{
-	assert(vbufferHandle.objFmt == ResourceViews::VBUFFER);
-	return &pipelineData[vbufferHandle.srcPipelineID].vbuffer;
-}
-
-GPUResource<ResourceViews::IBUFFER>* Pipeline::DecodeIBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> ibufferHandle)
-{
-	assert(ibufferHandle.objFmt == ResourceViews::IBUFFER);
-	return &pipelineData[ibufferHandle.srcPipelineID].ibuffer;
-}
-
-GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>* Pipeline::DecodeAccelStructHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> accelStructHandle)
-{
-	assert(accelStructHandle.objFmt == ResourceViews::RT_ACCEL_STRUCTURE);
-	return &pipelineData[accelStructHandle.srcPipelineID].pipelineAS;
+	assert(false && "Sharing index buffers across passes is unsupported; their input-assembler views and index counts are per-pass");
+	return {};
 }
 
 void Pipeline::EnableStaticSamplers()
@@ -467,28 +458,30 @@ void Pipeline::ResolveBindings()
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
 
-	DXWrapper::ResourceBindList bindList;
-	bindList.cbuffer = currBundle.cbuffer.GetResrcHandle();
-	bindList.cbufferEnabled = true;
+	DXWrapper::ResourceBindList bindList = {};
+	bindList.cbufferEnabled = currBundle.cbufferRegistered;
+	if (currBundle.cbufferRegistered)
+	{
+		bindList.cbuffer = MakeHandle<D3D_CBUFFER>(currBundle.cbuffer.resrcNdx);
+	}
 
 	// Structured buffers
-	for (uint32_t i = 0; i < currBundle.numStructBuffers; i++) bindList.structbuffers[i] = currBundle.structbuffers[i].GetResrcHandle();
+	for (uint32_t i = 0; i < currBundle.numStructBuffers; i++) bindList.structbuffers[i] = MakeHandle<D3D_STRUCTBUFFER>(currBundle.structbuffers[i].resrcNdx);
 	bindList.numStructbuffers = currBundle.numStructBuffers;
 
 	// Read-only textures
-	for (uint32_t i = 0; i < currBundle.numTexturesReadOnly; i++) bindList.readOnlyTextures[i] = currBundle.texturesReadOnly[i].GetResrcHandle();
+	for (uint32_t i = 0; i < currBundle.numTexturesReadOnly; i++) bindList.readOnlyTextures[i] = MakeHandle<D3D_TEXTURE>(currBundle.texturesReadOnly[i].resrcNdx);
 	bindList.numReadOnlyTextures = currBundle.numTexturesReadOnly;
 
 	// Read/write textures
-	for (uint32_t i = 0; i < currBundle.numTexturesRW; i++) bindList.rwTextures[i] = currBundle.texturesRW[i].GetResrcHandle();
+	for (uint32_t i = 0; i < currBundle.numTexturesRW; i++) bindList.rwTextures[i] = MakeHandle<D3D_TEXTURE>(currBundle.texturesRW[i].resrcNdx);
 	bindList.numRWTextures = currBundle.numTexturesRW;
 
 	// Make sure to specify structbuffer & texture binding order
 	currBundle.CopyBindingOrder(bindList.dynamicResourceBindingOrder);
 
 	// Acceleration structures
-	bindList.topLevelAS = currBundle.pipelineAS.GetResrcHandle().second; // Store using the second handle because top-level ASes are bound to the pipeline, not bottom-level ones
-	// (should maybe change that declaration order, since TLAS are composed from BLAS, not the other way around)
+	bindList.topLevelAS = currBundle.pipelineAS.GetResrcHandle().second; // Top-level ASes are what's bound; they're composed from bottom-level ones
 	bindList.tlasEnabled = currBundle.asRegistered;
 
 	// Samplers
@@ -498,48 +491,38 @@ void Pipeline::ResolveBindings()
 	// Generate (or reuse) descriptors in the frame's bindless heap, pick up the frame's root signature
 	DXWrapper::BindingMetadata metadata = DXWrapper::ResolveDescriptors(bindList, frameID);
 
-	for (uint32_t i = 0; i < metadata.numResources; i++)
+	// ResolveDescriptors records descriptors in a fixed order (cbuffer, then the dynamic resources in registration order, then the TLAS),
+	// so the slots map straight back onto our views. This used to match on resource index, which breaks if a pass binds one resource twice
+	uint32_t m = 0;
+	if (bindList.cbufferEnabled)
 	{
-		if (metadata.orderedUntypedResourceHandles[i] == currBundle.cbuffer.GetResrcHandle().index)
-		{
-			currBundle.cbufferBindingIndex = metadata.descriptorIndices[i];
-		}
+		currBundle.cbuffer.bindingIndex = metadata.descriptorIndices[m++];
+	}
 
-		for (uint32_t j = 0; j < currBundle.numStructBuffers; j++)
+	uint32_t structCounter = 0, readOnlyCounter = 0, rwCounter = 0;
+	const uint32_t numDynamic = currBundle.numStructBuffers + currBundle.numTexturesReadOnly + currBundle.numTexturesRW;
+	for (uint32_t i = 0; i < numDynamic; i++)
+	{
+		switch (bindList.dynamicResourceBindingOrder[i])
 		{
-			const uint64_t currStructBuffer = currBundle.structbuffers[j].GetResrcHandle().index;
-			if (metadata.orderedUntypedResourceHandles[i] == currStructBuffer)
-			{
-				currBundle.structbufferBindingIndices[j] = metadata.descriptorIndices[i];
-			}
-		}
-
-		for (uint32_t j = 0; j < currBundle.numTexturesReadOnly; j++)
-		{
-			const uint64_t currReadOnlyTexture = currBundle.texturesReadOnly[j].GetResrcHandle().index;
-			if (metadata.orderedUntypedResourceHandles[i] == currReadOnlyTexture)
-			{
-				currBundle.readOnlyTextureBindingIndices[j] = metadata.descriptorIndices[i];
-			}
-		}
-
-		for (uint32_t j = 0; j < currBundle.numTexturesRW; j++)
-		{
-			const uint64_t currTextureRW = currBundle.texturesRW[j].GetResrcHandle().index;
-			if (metadata.orderedUntypedResourceHandles[i] == currTextureRW)
-			{
-				currBundle.rwTextureBindingIndices[j] = metadata.descriptorIndices[i];
-			}
-		}
-
-		if (currBundle.asRegistered)
-		{
-			if (metadata.orderedUntypedResourceHandles[i] == currBundle.pipelineAS.GetResrcHandle().second.index)
-			{
-				currBundle.asBindingIndex = metadata.descriptorIndices[i];
-			}
+		case DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::STRUCTBUFFER:
+			currBundle.structbuffers[structCounter++].bindingIndex = metadata.descriptorIndices[m++];
+			break;
+		case DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_SAMPLED:
+			currBundle.texturesReadOnly[readOnlyCounter++].bindingIndex = metadata.descriptorIndices[m++];
+			break;
+		case DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS::TEXTURE_RW:
+			currBundle.texturesRW[rwCounter++].bindingIndex = metadata.descriptorIndices[m++];
+			break;
 		}
 	}
+
+	if (bindList.tlasEnabled)
+	{
+		currBundle.asBindingIndex = metadata.descriptorIndices[m++];
+	}
+
+	assert(m == metadata.numResources);
 
 	rootSig = metadata.rootsig;
 	resolvedRootSig = true;
@@ -547,22 +530,22 @@ void Pipeline::ResolveBindings()
 
 uint32_t Pipeline::CollectTextureAccesses(DXWrapper::PassAccess* out) const
 {
-	PipelineObjectBundle& currBundle = pipelineData[id]; // Non-const: GPUResource::GetResrcHandle() isn't const
+	PipelineObjectBundle& currBundle = pipelineData[id];
 	uint32_t count = 0;
 
 	for (uint32_t i = 0; i < currBundle.numTexturesRW; i++)
 	{
-		out[count++] = { currBundle.texturesRW[i].GetResrcHandle().index, ResourceViews::TEXTURE_DIRECT_WRITE };
+		out[count++] = { currBundle.texturesRW[i].resrcNdx, currBundle.texturesRW[i].view };
 	}
 
 	for (uint32_t i = 0; i < currBundle.numTexturesReadOnly; i++)
 	{
-		out[count++] = { currBundle.texturesReadOnly[i].GetResrcHandle().index, ResourceViews::TEXTURE_SUPPORTS_SAMPLING };
+		out[count++] = { currBundle.texturesReadOnly[i].resrcNdx, currBundle.texturesReadOnly[i].view };
 	}
 
 	for (uint32_t i = 0; i < currBundle.numRenderTargets; i++)
 	{
-		out[count++] = { currBundle.renderTargets[i].GetResrcHandle().index, ResourceViews::TEXTURE_RENDER_TARGET };
+		out[count++] = { currBundle.renderTargets[i].resrcNdx, currBundle.renderTargets[i].view };
 	}
 
 	if (currBundle.depthStencilTexRegistered)
@@ -659,7 +642,7 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::SHADER> Pipeline::RegisterGraphicsShade
 	DXWrapper::DataHandle<D3D_TEXTURE> pipelineRenderTargets[XPlatConstants::maxNumRenderTargetsPerPipeline()];
 	for (uint32_t i = 0; i < supportedRenderTargets; i++)
 	{
-		pipelineRenderTargets[i] = currBundle.renderTargets[i].GetResrcHandle();
+		pipelineRenderTargets[i] = MakeHandle<D3D_TEXTURE>(currBundle.renderTargets[i].resrcNdx);
 	}
 	desc.rasterBindings.numRenderTargets = currBundle.numRenderTargets;
 	desc.rasterBindings.renderTargets = pipelineRenderTargets;

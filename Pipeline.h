@@ -151,16 +151,8 @@ public:
 		}
 	}
 
-	// Access a registered resource through its handle
-	static GPUResource<ResourceViews::CBUFFER>* DecodeCBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> cbufferHandle);
-	static GPUResource<ResourceViews::STRUCTBUFFER_RW>* DecodeStructBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> structBufferHandle);
-	static GPUResource<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>* DecodeReadOnlyTextureHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> readOnlyTextureHandle);
-	static GPUResource<ResourceViews::TEXTURE_DIRECT_WRITE>* DecodeRWTextureHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> rwTextureHandle);
-	static GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>* DecodeRenderTargetHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> renderTargetHandle);
-	static GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL>* DecodeDepthTexHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> renderTargetHandle);
-	static GPUResource<ResourceViews::VBUFFER>* DecodeVBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> vbufferHandle);
-	static GPUResource<ResourceViews::IBUFFER>* DecodeIBufferHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> ibufferHandle);
-	static GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>* DecodeAccelStructHandle(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> accelStructHandle);
+	// Write new contents into this pass's constant buffer (CPU-visible upload memory)
+	void UpdateCBufferData(CPUMemory::ByteSpan bytes);
 
 	// Enable static point/linear samplers
 	void EnableStaticSamplers();

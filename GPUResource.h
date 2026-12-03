@@ -228,57 +228,6 @@ private:
 		return traits::isAccelStruct ? D3D_TEXTURE : traits::handleFormat; // Accel structures use a BLAS/TLAS pair instead (see resrc_ty); D3D_TEXTURE keeps the unused generator signature valid
 	}
 
-	struct StandardResrcTransitionGenerator
-	{
-		void operator()(ResourceViews beforeVariant, ResourceViews afterVariant, DXWrapper::DataHandle<d3dClassicResrcFinder()> resrc, uint8_t pipelineID)
-		{
-			DXWrapper::PrepareSharedView(afterVariant, resrc, pipelineID); // Barriers come later, from Frame::ResolvePassTransitions
-		}
-	};
-
-	struct AccelStructTransitionGenerator
-	{
-		void operator()(ResourceViews beforeVariant, ResourceViews afterVariant, std::pair<DXWrapper::DataHandle<D3D_ACCELSTRUCT_BLAS>, DXWrapper::DataHandle<D3D_ACCELSTRUCT_TLAS>>* resrc, uint8_t pipelineID)
-		{
-			// Transitions for acceleration structures are unsupported - hard to implement conceptually (which sub-AS should transition?), and overall challenging since GPU ASes use black-box formats that we'd have to 
-			// reverse-engineer for incoming transitions. Outgoing transitions are technically possible, but awkward since ASes contain two resource handles (TLAS, BLAS) and all other resources contain just one
-			assert(("Transitions to acceleration structures are unsupported", false));
-		}
-	};
-
-	using transition_gen = typename std::conditional<variant != ResourceViews::RT_ACCEL_STRUCTURE, StandardResrcTransitionGenerator, AccelStructTransitionGenerator>::type;
-
-	struct TransitionValidator
-	{
-		static void validate(ResourceViews beforeVariant, ResourceViews currentVariant, GPUResrcPermSetTextures resrcPermissions)
-		{
-			if constexpr (texture)
-			{
-				if (currentVariant == ResourceViews::TEXTURE_DIRECT_WRITE)
-				{
-					assert(("Direct-write/UAV resource requested without write permissions", resrcPermissions & GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES::TEXTURE_ACCESS_DIRECT_WRITES));
-				}
-				else if (currentVariant == ResourceViews::TEXTURE_SUPPORTS_SAMPLING)
-				{
-					assert(("Sampled resource rquested without read permissions", resrcPermissions & GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES::TEXTURE_ACCESS_DIRECT_READS));
-				}
-				else if (currentVariant == ResourceViews::TEXTURE_RENDER_TARGET)
-				{
-					assert(("Render-target resource requested without render-target permissions", resrcPermissions == GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES::TEXTURE_ACCESS_AS_RENDER_TARGET));
-				}
-				else if (variant == ResourceViews::TEXTURE_DEPTH_STENCIL)
-				{
-					assert(("Depth-stencil resource requested without depth-stencil permissions", resrcPermissions == GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES::TEXTURE_ACCESS_AS_DEPTH_STENCIL));
-				}
-			}
-		}
-		static void validate(ResourceViews beforeVariant, ResourceViews currentVariant, GPUResrcPermSetGeneric resrcPermissions)
-		{
-			// No valid transitions for non-texture resources
-			assert(false);
-		}
-	};
-
 public:
 
 	// Small default constructor to allow for arrays of uninitialized resources; just zeroes everything and returns
@@ -292,45 +241,12 @@ public:
 		gpuAccessSettings = accessSettings;
 	}
 
-	template<ResourceViews srcVariant>
-	void InitFromSharedResrc(GPUResource<srcVariant>* _src, uint8_t pipelineID) // Hopefully won't get circular references since I use a pointer here ^_^'
-	{
-		// Is the source resource shareable?
-		auto srcDesc = _src->GetDesc();
-
-		// Many resource variants can only be shared across pipelines under the same variant (i.e. straightforward buffer/texture reuse), usually ones with specialized
-		// layouts that can't easily be reused, or can only be reused with resource types that we don't support (e.g. index buffers <-> 1D textures). Texture staging layouts are trivial
-		// to reuse, but the resources themselves are allocated on system memory and specifically can't be accessed by the GPU (except through copies), so transitioning a staging resource
-		// to/from any other variant is impossible
-		// Vertex buffers and structured buffers can technically be transitioned easily, but vertex buffers come with a lot of implied state (input layout dependency, vertex element formats, vertex element counts...) that are difficult to supply for structbuffers
-		// and would make the RHI much more complicated if vbuffer/structbuffer transitions were supported
-		// Transitions for these resources can still be simulated with copies, e.g. vertex data can be copied into a structured buffer to allow alternating between hardware and software rasterization
-		// Runtime check: Pipeline's RegisterSharedResrc dispatches on a runtime view, so every src/dst pairing gets instantiated
-		assert((ResourceTraits<variant>::canChangeView || srcVariant == variant) && "Only textures can be shared under a different view");
-
-		// Everything will be defined already, so initialization is fast & easy
-		memcpy(this, _src, sizeof(GPUResource<srcVariant>)); // Incredibly sketchy, but effectively subverts access restrictions ^_^'
-
-		// Validate the change of view and prepare any views it needs (only if not an accel structure + not reusing a resource with the same variant).
-		// The barriers themselves are resolved per-pass once the whole frame is known (Frame::ResolvePassTransitions)
-		if constexpr (variant != ResourceViews::RT_ACCEL_STRUCTURE && (variant != srcVariant))
-		{
-			TransitionValidator::validate(srcVariant, variant, _src->GetGPUAccessSettings());
-			transition_gen()(srcVariant, variant, resrc, pipelineID);
-		}
-	}
-
-	void UpdateData(CPUMemory::ByteSpan data)
-	{
-		DXWrapper::UpdateResrcData(resrc, data);
-	}
-
 	// Resource properties
 	// We don't really want to modify these after setup
 	///////////////////////////////////////////////////
 
 	const resrc_desc GetDesc() const { return desc; }
-	const auto GetResrcHandle() { return resrc; }
+	const auto GetResrcHandle() const { return resrc; }
 	const AccessPermissions GetGPUAccessSettings() const { return gpuAccessSettings; }
 
 private:
