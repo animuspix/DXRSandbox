@@ -228,6 +228,12 @@ struct OutputMergerView
 };
 OutputMergerView outputMergerViews[maxResources] = {};
 
+// First-use clear values. They're also given to resource creation as the optimized clear value, which lets drivers fast-clear
+// (and keeps the debug layer from warning about mismatched clear values)
+static constexpr FLOAT renderTargetClearColour[4] = { 1.0f, 0.5f, 0.25f, 1.0f }; // Debug orange <3
+static constexpr FLOAT depthClearValue = 1.0f; // Far plane, so the first draw passes the default LESS test
+static constexpr UINT8 stencilClearValue = 0;
+
 static void RecordOutputMergerView(uint64_t resrcNdx, D3D12_CPU_DESCRIPTOR_HANDLE handle, bool isDepthStencil)
 {
 	if (!outputMergerViews[resrcNdx].valid) // Any one view will do for clearing
@@ -2043,7 +2049,7 @@ void PlaceResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3
 				desc.Width = resrcFootprint;
 				desc.Height = 1;
 				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-				device->CreatePlacedResource(version.stagingHeap.Get(), version.stagingOffset, &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, clearVal, IID_PPV_ARGS(&staging));
+				device->CreatePlacedResource(version.stagingHeap.Get(), version.stagingOffset, &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, nullptr /* buffers can't have clear values */, IID_PPV_ARGS(&staging));
 				memcpy(&desc, &_inDesc, sizeof(decltype(desc)));
 
 				// Upload source data
@@ -2092,7 +2098,7 @@ void PlaceResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3
 				// Somewhat concermed and considering using committed resources here - temp data on placed resources could quickly cause fragmentation
 				const auto resrcFlags = desc.Flags; // Cache flags, we have to zero them for temp allocs
 				desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-				HRESULT success = device->CreatePlacedResource(version.stagingHeap.Get(), version.stagingOffset, &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, clearVal, IID_PPV_ARGS(&staging));
+				HRESULT success = device->CreatePlacedResource(version.stagingHeap.Get(), version.stagingOffset, &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, nullptr /* buffers can't have clear values */, IID_PPV_ARGS(&staging));
 				assert(success == S_OK);
 
 				memcpy(&desc.Flags, &resrcFlags, sizeof(decltype(desc.Flags)));
@@ -2341,7 +2347,12 @@ DXWrapper::DataHandle<D3D_TEXTURE> DXWrapper::GenerateStandardTexture(uint32_t w
 
 	// Create resource
 	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
-	PlaceResource(resrcDesc, initState, nullptr, footprint, false, srcData, resrcOffset);
+	// Render-targets get an optimized clear value matching ClearUninitializedTargets (only legal on resources that allow render-target use)
+	D3D12_CLEAR_VALUE rtClear = {};
+	rtClear.Format = resrcDesc.Format;
+	memcpy(rtClear.Color, renderTargetClearColour, sizeof(rtClear.Color));
+	D3D12_CLEAR_VALUE* clearVal = (textureVariant == TextureViews::RENDER_TARGET) ? &rtClear : nullptr;
+	PlaceResource(resrcDesc, initState, clearVal, footprint, false, srcData, resrcOffset);
 	resources[resrcOffset].curr_variant = textureVariant == TextureViews::DIRECT_WRITE ? ResourceViews::TEXTURE_DIRECT_WRITE :
 		textureVariant == TextureViews::SUPPORTS_SAMPLING ? ResourceViews::TEXTURE_SUPPORTS_SAMPLING :
 		/*textureVariant == TextureViews::RENDER_TARGET ? */ResourceViews::TEXTURE_RENDER_TARGET;
@@ -2383,7 +2394,12 @@ DXWrapper::DataHandle<D3D_TEXTURE> DXWrapper::GenerateDepthStencilTexture(uint32
 	// Create resource
 	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
 	const uint64_t footprint = resrcDesc.Width * resrcDesc.Height * resrcDesc.SampleDesc.Count * getTextureFormatSize(resrcDesc.Format);
-	PlaceResource(resrcDesc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_DEPTH_WRITE /* Don't *think* I'd ever want to initialize a resource as depth-read, but...tbh idek, I might want to revisit this */, nullptr, footprint, false, srcData, resrcOffset);
+	// Optimized clear value, matching ClearUninitializedTargets
+	D3D12_CLEAR_VALUE dsClear = {};
+	dsClear.Format = resrcDesc.Format;
+	dsClear.DepthStencil.Depth = depthClearValue;
+	dsClear.DepthStencil.Stencil = stencilClearValue;
+	PlaceResource(resrcDesc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_DEPTH_WRITE /* Don't *think* I'd ever want to initialize a resource as depth-read, but...tbh idek, I might want to revisit this */, &dsClear, footprint, false, srcData, resrcOffset);
 	resources[resrcOffset].curr_variant = ResourceViews::TEXTURE_DEPTH_STENCIL;
 	resources[resrcOffset].is_variant_supported[(uint32_t)ResourceViews::TEXTURE_DEPTH_STENCIL] = true;
 	textureFmts[resrcOffset] = resrcDesc.Format;
@@ -2815,12 +2831,11 @@ static void ClearUninitializedTargets()
 
 		if (view.isDepthStencil)
 		{
-			bgCmdList->ClearDepthStencilView(view.handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr); // Depth 1 = far plane, so the first draw passes a LESS test
+			bgCmdList->ClearDepthStencilView(view.handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depthClearValue, stencilClearValue, 0, nullptr);
 		}
 		else
 		{
-			const FLOAT clearColour[4] = { 1.0f, 0.5f, 0.25f, 1.0f }; // Debug orange <3
-			bgCmdList->ClearRenderTargetView(view.handle, clearColour, 0, nullptr);
+			bgCmdList->ClearRenderTargetView(view.handle, renderTargetClearColour, 0, nullptr);
 		}
 
 		if (homeState != clearState)
