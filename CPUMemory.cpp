@@ -1,13 +1,10 @@
 #include "CPUMemory.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <algorithm>
 
-#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#endif
 
 // One reservation for both arenas: [0, persistentBudget) is the persistent arena, [persistentBudget, reservationBytes) is the scratch stack.
 // Handles are byte offsets from [base], so both arenas share one handle space
@@ -44,10 +41,8 @@ static void CommitUpTo(Arena& arena, uint64_t bytesNeeded)
 	}
 
 	const uint64_t newCommitted = std::min(AlignUp(bytesNeeded, commitGranularity), arena.budget);
-#ifdef _WIN32
 	void* committed = VirtualAlloc(base + arena.start + arena.committed, static_cast<SIZE_T>(newCommitted - arena.committed), MEM_COMMIT, PAGE_READWRITE);
 	assert(committed != nullptr && "Failed to commit CPU memory (system out of memory?)");
-#endif
 	arena.committed = newCommitted;
 }
 
@@ -55,12 +50,8 @@ void CPUMemory::Init()
 {
 	assert(base == nullptr && "CPUMemory::Init() called twice");
 
-#ifdef _WIN32
 	// Reserve address space only; pages are committed as the arenas grow
 	base = static_cast<char*>(VirtualAlloc(nullptr, static_cast<SIZE_T>(reservationBytes), MEM_RESERVE, PAGE_NOACCESS));
-#else
-	base = static_cast<char*>(malloc(reservationBytes)); // Fallback; most platforms overcommit lazily anyway
-#endif
 	assert(base != nullptr && "Failed to reserve CPU memory");
 
 	persistentArena = {};
@@ -83,18 +74,10 @@ void CPUMemory::DeInit()
 	char report[256] = {};
 	snprintf(report, sizeof(report), "CPUMemory: persistent high-water %.2f MiB, scratch high-water %.2f MiB\n",
 		persistentArena.highWater / (1024.0 * 1024.0), scratchArena.highWater / (1024.0 * 1024.0));
-#ifdef _WIN32
 	OutputDebugStringA(report);
-#else
-	printf("%s", report);
-#endif
 #endif
 
-#ifdef _WIN32
 	VirtualFree(base, 0, MEM_RELEASE);
-#else
-	free(base);
-#endif
 	base = nullptr;
 	persistentArena = {};
 	scratchArena = {};
