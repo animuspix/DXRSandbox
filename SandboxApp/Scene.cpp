@@ -63,9 +63,10 @@ Scene::Scene(const char* path)
 {
 	std::fstream scene(path);
 
-	// Load header
-	auto header = CPUMemory::AllocateSingle<DXRSS_Header>();
-	auto headerBytes = CPUMemory::AllocateArray<uint8_t>(sizeof(DXRSS_Header));
+	// Load header (into scratch; only the settings copied out of it are kept)
+	CPUMemory::ScratchScope scratch;
+	auto header = CPUMemory::AllocateScratchSingle<DXRSS_Header>();
+	auto headerBytes = CPUMemory::AllocateScratchArray<uint8_t>(sizeof(DXRSS_Header));
 	
 	scene.read(reinterpret_cast<char*>(&headerBytes[0]), sizeof(DXRSS_Header));
 	CPUMemory::CopyData(reinterpret_cast<void*>(&headerBytes[0]), header);
@@ -85,10 +86,7 @@ Scene::Scene(const char* path)
 
 	scene.read(modelBytes, modelFootprint);
 	model = modelData;
-
-	// Release memory
-	CPUMemory::Free(header);
-}
+} // [scratch] releases the header here
 
 void Scene::EncodeScene(const char* path)
 {

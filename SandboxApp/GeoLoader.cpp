@@ -72,28 +72,32 @@ void GeoLoader::LoadObj(const char* path, MeshLoadParams params)
 	const uintmax_t fsize = std::filesystem::file_size(path);
 	assert(fsize < CPUMemory::memSizeLimit);
 
+	// File contents + parsing temporaries are scratch, released when the loader returns; only the out-params (and the material
+	// textures allocated at the end) are persistent
+	CPUMemory::ScratchScope scratch;
+
 	// Load model data
 	const CPUMemory::MemSize pathBytes = static_cast<CPUMemory::MemSize>(fsize);
-	CPUMemory::ArrayAllocHandle<char> modelData = CPUMemory::AllocateArray<char>(pathBytes);
+	CPUMemory::ArrayAllocHandle<char> modelData = CPUMemory::AllocateScratchArray<char>(pathBytes);
 	strm.read(&modelData[0], pathBytes);
 	const size_t strmLen = strm.gcount(); // Varying newlines across platforms mean reported file size can be larger (but probably not smaller) than actual readable size
 
 	// Allocate temporary storage for vertex elements
 	uint8_t vertStride = 0;
 	uint32_t vertsFront = 0;
-	auto verts = CPUMemory::AllocateArray<float>(pathBytes);
+	auto verts = CPUMemory::AllocateScratchArray<float>(pathBytes);
 
 	uint8_t uvStride = 0;
 	uint32_t uvsFront = 0;
-	auto uvs = CPUMemory::AllocateArray<float>(pathBytes);
+	auto uvs = CPUMemory::AllocateScratchArray<float>(pathBytes);
 
 	uint8_t normalsStride = 0;
 	uint32_t normalsFront = 0;
-	auto normals = CPUMemory::AllocateArray<float>(pathBytes);
+	auto normals = CPUMemory::AllocateScratchArray<float>(pathBytes);
 
 	uint8_t facesStride = 0;
 	uint32_t facesFront = 0;
-	auto faces = CPUMemory::AllocateArray<OBJ_BinaryFace>(pathBytes);
+	auto faces = CPUMemory::AllocateScratchArray<OBJ_BinaryFace>(pathBytes);
 
 	// Sort candidates for each element into temp storage
 	OBJ_ATTRIB_DECODE_MODE decodeMode = {};
@@ -309,7 +313,7 @@ void GeoLoader::LoadObj(const char* path, MeshLoadParams params)
 		*params.outNumVts = vertsFront / vertStride;
 
 		// Load indices for geometry + attributes (facesStride will indicate whether they index quads or tris)
-		auto uvNdces = CPUMemory::AllocateArray<OBJ_AttribVtNdxPair>(facesFront * 2);
+		auto uvNdces = CPUMemory::AllocateScratchArray<OBJ_AttribVtNdxPair>(facesFront * 2);
 		uint64_t numUVNdces = facesFront;
 
 		for (uint32_t i = 0; i < facesFront; i++)
@@ -341,8 +345,9 @@ void GeoLoader::LoadObj(const char* path, MeshLoadParams params)
 		// Split quads if needed
 		if (facesStride == 4)
 		{
-			auto triNdces = CPUMemory::AllocateArray<uint64_t>(facesFront * 2);
-			auto uvTriNdces = CPUMemory::AllocateArray<OBJ_AttribVtNdxPair>(facesFront * 2);
+			CPUMemory::ScratchScope quadScratch; // Releases the triangulation buffers at the end of this block
+			auto triNdces = CPUMemory::AllocateScratchArray<uint64_t>(facesFront * 2);
+			auto uvTriNdces = CPUMemory::AllocateScratchArray<OBJ_AttribVtNdxPair>(facesFront * 2);
 
 			uint32_t triNdcesFront = 0;
 			uint32_t uvTriNdcesFront = 0;
@@ -400,9 +405,6 @@ void GeoLoader::LoadObj(const char* path, MeshLoadParams params)
 			*params.outNumNdces = triNdcesFront;
 			numUVNdces = uvTriNdcesFront;
 
-			CPUMemory::Free(triNdces);
-			CPUMemory::Free(uvTriNdces);
-
 #ifdef _DEBUG
 			for (uint32_t i = 0; i < triNdcesFront; i += 3)
 			{
@@ -446,7 +448,7 @@ void GeoLoader::LoadObj(const char* path, MeshLoadParams params)
 #ifdef CPU_NORMAL_EXTRACTION
 		// Abstract indices into triangles, and resolve face normals
 		const uint32_t numTris = *params.outNumNdces / 3;
-		auto triMetaBuff = CPUMemory::AllocateArray<TriMeta>(numTris);
+		auto triMetaBuff = CPUMemory::AllocateScratchArray<TriMeta>(numTris);
 		for (uint32_t i = 0; i < *params.outNumNdces; i += 3)
 		{
 			const uint32_t indices[3] = { params.outNdces[i], params.outNdces[i + 1], params.outNdces[i + 2] };
@@ -465,7 +467,7 @@ void GeoLoader::LoadObj(const char* path, MeshLoadParams params)
 		}
 
 		// Compute adjacent tris for each face
-		auto vertMetaBuff = CPUMemory::AllocateArray<VertMeta>(*params.outNumVts);
+		auto vertMetaBuff = CPUMemory::AllocateScratchArray<VertMeta>(*params.outNumVts);
 		for (uint32_t i = 0; i < *params.outNumVts; i++)
 		{
 			VertMeta& vt = vertMetaBuff[i];
@@ -518,16 +520,9 @@ void GeoLoader::LoadObj(const char* path, MeshLoadParams params)
 			params.outVerts[uvNdces[i].vt].mat.z = 0;
 			params.outVerts[uvNdces[i].vt].mat.w = static_cast<uint8_t>(SCATTERING_FUNCTIONS::OREN_NAYAR); // OBJ imports are always white + smooth + diffuse
 		}
-
-		CPUMemory::Free(uvNdces);
 	}
 
-	// Free unneeded geometry allocations
-	CPUMemory::Free(modelData);
-	CPUMemory::Free(verts);
-	CPUMemory::Free(uvs);
-	CPUMemory::Free(normals);
-	CPUMemory::Free(faces);
+	// Geometry temporaries (modelData, verts, uvs, normals, faces, uvNdces) are released when [scratch] ends, at the end of this function
 
 	// Generate placeholder spectral texture (assumed white)
 	*params.outSpectralTexWidth = 1024;
@@ -553,7 +548,8 @@ void GeoLoader::LoadDXRS(const char* path, MeshLoadParams params)
 	assert(fsize < CPUMemory::memSizeLimit);
 
 	const CPUMemory::MemSize pathBytes = static_cast<CPUMemory::MemSize>(fsize);
-	auto fileLocal = CPUMemory::AllocateArray<char>(pathBytes);
+	CPUMemory::ScratchScope scratch; // The file contents are only needed while copying out of them
+	auto fileLocal = CPUMemory::AllocateScratchArray<char>(pathBytes);
 	strm.read(&fileLocal[0], pathBytes);
 
 	CPUMemory::MemOffset fOffset = 0;

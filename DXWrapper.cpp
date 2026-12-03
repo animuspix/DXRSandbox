@@ -164,8 +164,7 @@ public:
 
 	D3D12_INPUT_LAYOUT_DESC GetDesc()
 	{
-		// Precondition - apiLayoutDesc.pInputElementDescs must equal inputElementDescsAlloc, they can drift apart when our allocator
-		// de-fragments (reallocating [inputElementDescsAlloc]) on releasing other data
+		// CPUMemory no longer moves allocations, so this pointer can't drift any more; refreshing it is harmless
 		apiLayoutDesc.pInputElementDescs = &inputElementDescsAlloc[0];
 		return apiLayoutDesc;
 	}
@@ -340,7 +339,7 @@ struct BufferReadbackEvent
 	uint32_t srcResrcNdx; // Index into [resources]
 	ComPtr<ID3D12Resource> stagingResrc; // Temporary resource in the version's readback heap (also held by its [tmpResrcPool])
 	uint64_t numBytes; // Bytes to copy back; min(source width, destination length)
-	CPUMemory::ByteSpan dst; // Resolved to a pointer only when the copy completes, since CPUMemory can move data before then
+	CPUMemory::ByteSpan dst; // Resolved to a pointer only when the copy completes (CPUMemory no longer moves data, but this keeps the event independent of that)
 	bool* onComplete;
 };
 
@@ -1118,11 +1117,12 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 
 DXWrapper::DataHandle<D3D_RASTER_INPUT_LAYOUT> DXWrapper::ResolveInputLayout(StandardResrcFmts* elementFormats, VertexEltSemantics* semantics, uint32_t numEltsPerVert)
 {
-	// Allocate scratch memory
+	// Allocate scratch memory (released when this function returns; matched layouts are copied into persistent memory by InputLayoutDesc::Init)
+	CPUMemory::ScratchScope scratch;
 	const size_t eltsFootprint = sizeof(D3D12_INPUT_ELEMENT_DESC) * numEltsPerVert;
-	CPUMemory::ArrayAllocHandle<D3D12_INPUT_ELEMENT_DESC> elts = CPUMemory::AllocateArray<D3D12_INPUT_ELEMENT_DESC>(numEltsPerVert);
+	CPUMemory::ArrayAllocHandle<D3D12_INPUT_ELEMENT_DESC> elts = CPUMemory::AllocateScratchArray<D3D12_INPUT_ELEMENT_DESC>(numEltsPerVert);
 
-	CPUMemory::ArrayAllocHandle<uint32_t> semanticIndicesPerElt = CPUMemory::AllocateArray<uint32_t>(numEltsPerVert);
+	CPUMemory::ArrayAllocHandle<uint32_t> semanticIndicesPerElt = CPUMemory::AllocateScratchArray<uint32_t>(numEltsPerVert);
 
 	// Resolve semantic indices
 	uint32_t semanticCounts[(uint32_t)VertexEltSemantics::NUM_SUPPORTED_SEMANTICS] = {};
@@ -1185,10 +1185,7 @@ DXWrapper::DataHandle<D3D_RASTER_INPUT_LAYOUT> DXWrapper::ResolveInputLayout(Sta
 		handle.index = matchingInputLayout;
 	}
 
-	// Free staging elements allocation
-	CPUMemory::Free(elts);
-
-	return handle;
+	return handle; // [scratch] releases the staging elements here
 }
 
 D3D12_RESOURCE_STATES decodeVariantToState(ResourceViews variant)
@@ -1526,7 +1523,7 @@ struct LoadedShaderBytecode
 		uint32_t pathSize = static_cast<uint32_t>(fileSize); // Shaders are probably smaller than 4GB
 
 		// Load shader
-		data = CPUMemory::AllocateArray<char>(pathSize); // Disordered alloc/de-alloc, better to use in-built memory management (should really improve my cpu allocator)
+		data = CPUMemory::AllocateScratchArray<char>(pathSize); // Released by [scratch] when this object is destroyed
 		std::ifstream fstrm(path, std::ios::in | std::ios::binary);
 		fstrm.read(&data[0], pathSize);
 		fstrm.close();
@@ -1534,12 +1531,9 @@ struct LoadedShaderBytecode
 		length = pathSize;
 	}
 
-	~LoadedShaderBytecode()
-	{
-		// Clear temporary memory
-		CPUMemory::Free(data);
-	}
-
+	// Declared first, so it opens before [data] is allocated and closes when the object is destroyed.
+	// Several LoadedShaderBytecode objects can be alive at once (e.g. VS + PS); as locals, they're destroyed in reverse order, which is what the scratch stack needs
+	CPUMemory::ScratchScope scratch;
 	CPUMemory::ArrayAllocHandle<char> data;
 	uint32_t length = 0;
 };
@@ -1867,7 +1861,8 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateRayPSO(const char* precompiled
 	};
 
 
-	CPUMemory::ArrayAllocHandle<D3D12_STATE_SUBOBJECT> subobjects = CPUMemory::AllocateArray<D3D12_STATE_SUBOBJECT>(RTPSO_SUBOBJECTS::NUM_SUBOBJECTS);
+	CPUMemory::ScratchScope scratch; // Subobject/export descriptions only need to live until the state object is created
+	CPUMemory::ArrayAllocHandle<D3D12_STATE_SUBOBJECT> subobjects = CPUMemory::AllocateScratchArray<D3D12_STATE_SUBOBJECT>(RTPSO_SUBOBJECTS::NUM_SUBOBJECTS);
 
 	// State-bundle setup
 	D3D12_STATE_OBJECT_DESC rtDispatchState;
@@ -1886,7 +1881,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateRayPSO(const char* precompiled
 	// Preparing linker markup
 	dxilDesc->NumExports = 3; // Raygen, closest-hit, miss
 
-	CPUMemory::ArrayAllocHandle<D3D12_EXPORT_DESC> exports = CPUMemory::AllocateArray<D3D12_EXPORT_DESC>(dxilDesc->NumExports);
+	CPUMemory::ArrayAllocHandle<D3D12_EXPORT_DESC> exports = CPUMemory::AllocateScratchArray<D3D12_EXPORT_DESC>(dxilDesc->NumExports);
 
 	exports[0].ExportToRename = NULL;
 	exports[0].Name = raygenStageName;

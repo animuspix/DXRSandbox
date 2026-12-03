@@ -131,6 +131,10 @@ void UpdateComputeConstants(CPUMemory::SingleAllocHandle<Render::FrameConstants>
 
 void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& sceneGeo, XPlatUtils::BakedGeoBuffers& viewGeo, Material& material, CPUMemory::SingleAllocHandle<FrameConstants> frameConstants)
 {
+	// CPU-side source data for GPU resources (triangle buffer, AS seed, PRNG streams) only needs to live until it's uploaded, which
+	// happens when the frame is finalized below; it's scratch, released when Init returns
+	CPUMemory::ScratchScope scratch;
+
 	// Store the active render mode
 	currMode = mode;
 
@@ -200,7 +204,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 
 	CPUMemory::MemSize sourceNdxFootprint = 0;
 	uint32_t* sourceNdces = static_cast<uint32_t*>(sceneGeo.ibufferDesc.srcData.Bytes(sourceNdxFootprint));
-	auto tribufferMemory = CPUMemory::AllocateArray<IndexedTriangle>(numTris);
+	auto tribufferMemory = CPUMemory::AllocateScratchArray<IndexedTriangle>(numTris);
 	for (uint32_t i = 0; i < numTris; i++)
 	{
 		const uint32_t indexProvoking = i * 3;
@@ -215,7 +219,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 
 	// AS write-out (seeing if I can get away with just Morton-order tri-indices)
 	GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc as_Desc;
-	CPUMemory::ArrayAllocHandle<uint> bvhAS = CPUMemory::AllocateArray<uint>(numTris);
+	CPUMemory::ArrayAllocHandle<uint> bvhAS = CPUMemory::AllocateScratchArray<uint>(numTris);
 
 	// Simple zero-init; cells are populated on the GPU
 	CPUMemory::ZeroData(bvhAS);
@@ -322,7 +326,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 	uavTexDesc.resrcName = L"computeTarget";
 
 	// GPU PRNG state (one stream per-pixel/ray-path)
-	CPUMemory::ArrayAllocHandle<GPU_PRNG_Channel> prngState = CPUMemory::AllocateArray<GPU_PRNG_Channel>(screenWidth * screenHeight);
+	CPUMemory::ArrayAllocHandle<GPU_PRNG_Channel> prngState = CPUMemory::AllocateScratchArray<GPU_PRNG_Channel>(screenWidth * screenHeight);
 	SeedPerPixelPRNG(prngState, screenWidth * screenHeight);
 
 	GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc prng_Desc;
@@ -439,10 +443,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 	//																																								 // Could also do russian-roulette inside our raygen stage...got some notes in the ray library about that now
 	//shader_table_frame.pipes[0].BakeCmdList();
 
-	// Memory clean-up
-	//CPUMemory::Free(prngState);
-	//CPUMemory::Free(bvhAS);
-	//CPUMemory::Free(tribufferMemory);
+	// Memory clean-up: prngState, bvhAS and tribufferMemory are scratch, released when [scratch] ends
 }
 
 void Render::UpdateFrameConstants(CPUMemory::SingleAllocHandle<FrameConstants> frameConstants)

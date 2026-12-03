@@ -1,30 +1,44 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 #include <type_traits>
 #include <concepts>
 #include <assert.h>
 #include <limits>
+#include <cstddef>
 
 #undef min
 #undef max
 
+// CPU memory for DXRSandbox: two linear allocators carved out of one address-space reservation made at Init().
+//
+// - The persistent arena holds anything that lives for the rest of the app (scene data, pipeline bundles, render state).
+//   Allocations only ever bump a pointer forward, and are never freed individually; everything goes at DeInit().
+// - The scratch stack holds short-lived working memory (file contents, loader temporaries, setup streams). Scratch allocations
+//   are only legal inside a ScratchScope, and every scratch allocation made inside a scope is released when the scope ends.
+//   Scopes nest like a stack.
+//
+// Memory never moves, so handles are plain byte offsets from the reservation's base and pointers taken from them stay valid
+// for the allocation's lifetime. (The old allocator compacted memory on every free, which needed two handle tables, half its
+// budget as copy scratch, and invalidated every raw pointer whenever anything was freed.)
+//
+// Pages are reserved up front and committed as each arena grows, so the budgets below cost address space, not memory,
+// until they're used.
 class CPUMemory
 {
 	public:
-#ifdef MEM_MGR_TEST
-		static constexpr uint64_t initAlloc = 1024 * 1024 * 1024; // ~1GiB
-#else
-		// Note the first 4MB or so are reserved for internal book-keeping
-		// (buffers of allocations etc, needed if we want to support frees
-		// within the allocator and not just off the end)
-		static constexpr uint64_t initAlloc = 1024 * 1024 * 1024;
-#endif
+		static constexpr uint64_t persistentBudget = 1024ull * 1024 * 1024; // 1GiB
+		static constexpr uint64_t scratchBudget = 1024ull * 1024 * 1024; // 1GiB; the OBJ loader's temporaries are sized from the file and can be large
+		static constexpr uint64_t reservationBytes = persistentBudget + scratchBudget;
+
+		// Default alignment for every allocation; enough for SIMD types (float4/vec4) and anything with natural alignment
+		static constexpr uint64_t defaultAlignment = alignof(std::max_align_t);
 
 	private:
-		using allocHandleMetaT0 = std::conditional_t<(initAlloc > UINT8_MAX), uint16_t, uint8_t>;
-		using allocHandleMetaT1 = std::conditional_t<(initAlloc > UINT16_MAX), uint32_t, allocHandleMetaT0>;
-		using allocHandleMetaT2 = std::conditional_t<(initAlloc > UINT32_MAX), uint64_t, allocHandleMetaT1> ;
+		using allocHandleMetaT0 = std::conditional_t<(reservationBytes > UINT8_MAX), uint16_t, uint8_t>;
+		using allocHandleMetaT1 = std::conditional_t<(reservationBytes > UINT16_MAX), uint32_t, allocHandleMetaT0>;
+		using allocHandleMetaT2 = std::conditional_t<(reservationBytes >= UINT32_MAX), uint64_t, allocHandleMetaT1>; // >= keeps UINT32_MAX free for emptyAllocHandle
 		using sizeType = allocHandleMetaT2;
 
 	public:
@@ -37,7 +51,7 @@ class CPUMemory
 		static constexpr MemOffset invalidMemOffset = static_cast<MemOffset>(emptyAllocHandle);
 
 	private:
-		static char* GetHandlePtr(AllocHandle handle);
+		static char* GetHandlePtr(AllocHandle handle); // Base address + offset; asserts on empty handles
 
 		template<typename ptrType>
 		static ptrType* GetHandlePtr(AllocHandle handle)
@@ -67,7 +81,7 @@ class CPUMemory
 
 				bool HasDefinedElements()
 				{
-					return owningHandle != emptyAllocHandle && length != 0 && offset < length;
+					return owningHandle != emptyAllocHandle && length != 0; // Used to also require offset < length, which rejected valid sub-spans
 				}
 
 				ByteSpan() : owningHandle(emptyAllocHandle), offset(0), length(0) {};
@@ -175,11 +189,11 @@ class CPUMemory
 
 					ByteSpan GetByteSpan()
 					{
-						return ByteSpan(owningHandle, offsetInElements, lengthInElements * sizeof(ownerElementType));
+						return ByteSpan(owningHandle, offsetInElements * sizeof(ownerElementType), lengthInElements * sizeof(ownerElementType)); // ByteSpan offsets are in bytes
 					}
 
-					template<typename type>
-					void CopyDataFrom(ArrayAllocHandle<type> src)
+					template<typename otherType>
+					void CopyDataFrom(ArrayAllocHandle<otherType> src)
 					{
 						assert(owningHandle != emptyAllocHandle);
 						assert(src.handle != emptyAllocHandle);
@@ -188,8 +202,8 @@ class CPUMemory
 						CopyDataFrom(GetHandlePtr(src.handle));
 					}
 
-					template<typename type>
-					void CopyDataTo(ArrayAllocHandle<type> dst)
+					template<typename otherType>
+					void CopyDataTo(ArrayAllocHandle<otherType> dst)
 					{
 						assert(owningHandle != emptyAllocHandle);
 						assert(dst.handle != emptyAllocHandle);
@@ -352,7 +366,11 @@ class CPUMemory
 		template<typename type>
 		static void CopyData(ArrayAllocHandle<type> src, ByteSpan dst)
 		{
-			CopyData(dst, src);
+			assert(src.handle != emptyAllocHandle);
+			assert(dst.owningHandle != emptyAllocHandle);
+			assert(src.arrayLen * sizeof(type) <= dst.length);
+
+			memcpy(GetHandlePtr(dst.owningHandle) + dst.offset, GetHandlePtr(src.handle), src.arrayLen * sizeof(type)); // Used to forward to CopyData(dst, src), copying the wrong way
 		}
 
 		template<typename type>
@@ -370,9 +388,7 @@ class CPUMemory
 		{
 			const type* ptrA = CPUMemory::GetHandlePtr<type>(a.handle);
 			const type* ptrB = CPUMemory::GetHandlePtr<type>(b.handle);
-
-			assert(a.arrayLen == b.arrayLen);
-			return memcmp(ptrA, ptrB, a.arrayLen * sizeof(type));
+			return memcmp(ptrA, ptrB, sizeof(type));
 		}
 
 		template<typename type>
@@ -390,72 +406,100 @@ class CPUMemory
 			return CompareData(b, a);
 		}
 
+		// Persistent allocations (live until DeInit)
+		/////////////////////////////////////////////
+
 		template<typename type>
 		static SingleAllocHandle<type> AllocateSingle()
 		{
-			return SingleAllocHandle<type>(AllocateRange(sizeof(type)));
+			return SingleAllocHandle<type>(AllocateRange(ARENA::PERSISTENT, sizeof(type), AlignmentFor<type>()));
 		}
 
 		template<typename arrayType, MemSize num>
 		static ArrayAllocHandle<arrayType> AllocateArrayStatic()
 		{
-			ArrayAllocHandle<arrayType> arrayHandle;
-			
-			const uint64_t allocSize = sizeof(arrayType) * num;
-			assert(allocSize < initAlloc); 
-			
-			arrayHandle.handle = AllocateRange(static_cast<MemSize>(allocSize));
-			arrayHandle.arrayLen = num;
-			return arrayHandle;
+			static_assert((sizeof(arrayType) * num) < persistentBudget, "Static array is larger than the persistent arena");
+			return ArrayAllocHandle<arrayType>(num, AllocateRange(ARENA::PERSISTENT, ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
 		}
 
 		template<typename arrayType>
 		static ArrayAllocHandle<arrayType> AllocateArray(MemSize num)
 		{
-			ArrayAllocHandle<arrayType> arrayHandle;
-			
-			const uint64_t allocSize = sizeof(arrayType) * num;
-			assert(allocSize < initAlloc);
-
-			arrayHandle.handle = AllocateRange(static_cast<MemSize>(allocSize));
-			arrayHandle.arrayLen = num;
-			return arrayHandle;
+			return ArrayAllocHandle<arrayType>(num, AllocateRange(ARENA::PERSISTENT, ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
 		}
+
+		// Scratch allocations (released when the innermost ScratchScope ends; only legal inside one)
+		/////////////////////////////////////////////////////////////////////////////////////////////
+
+		template<typename type>
+		static SingleAllocHandle<type> AllocateScratchSingle()
+		{
+			return SingleAllocHandle<type>(AllocateRange(ARENA::SCRATCH, sizeof(type), AlignmentFor<type>()));
+		}
+
+		template<typename arrayType, MemSize num>
+		static ArrayAllocHandle<arrayType> AllocateScratchArrayStatic()
+		{
+			static_assert((sizeof(arrayType) * num) < scratchBudget, "Static array is larger than the scratch stack");
+			return ArrayAllocHandle<arrayType>(num, AllocateRange(ARENA::SCRATCH, ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
+		}
+
+		template<typename arrayType>
+		static ArrayAllocHandle<arrayType> AllocateScratchArray(MemSize num)
+		{
+			return ArrayAllocHandle<arrayType>(num, AllocateRange(ARENA::SCRATCH, ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
+		}
+
+		// Marks the scratch stack on construction and rewinds it on destruction, releasing every scratch allocation made inside.
+		// Scopes must end in the reverse order they started (automatic for locals and members); handles to scratch memory must not outlive their scope.
+		// In debug builds, rewound memory is filled with 0xCD so use-after-scope reads stand out
+		class ScratchScope
+		{
+			public:
+				ScratchScope();
+				~ScratchScope();
+
+				ScratchScope(const ScratchScope&) = delete;
+				ScratchScope& operator=(const ScratchScope&) = delete;
+
+			private:
+				MemOffset marker;
+				uint32_t depth;
+		};
 
 		static void Init();
-		static void DeInit();
+		static void DeInit(); // Asserts if a ScratchScope is still open
+
+		// Diagnostics: bytes in use + the most ever used, per arena
+		struct ArenaStats
+		{
+			uint64_t usedBytes;
+			uint64_t highWaterBytes;
+			uint64_t committedBytes;
+		};
+		static ArenaStats PersistentStats();
+		static ArenaStats ScratchStats();
 
 	private:
-		static void Free(AllocHandle handle);
-	public:
-		template<typename HandleType>
-		static void Free(ArrayAllocHandle<HandleType> _handle)
+		enum class ARENA
 		{
-			Free(_handle.handle);
+			PERSISTENT,
+			SCRATCH
+		};
+
+		template<typename type>
+		static constexpr uint64_t AlignmentFor()
+		{
+			return alignof(type) > defaultAlignment ? alignof(type) : defaultAlignment;
 		}
 
-		template<typename HandleType>
-		static void Free(SingleAllocHandle<HandleType> _handle)
+		template<typename type>
+		static MemSize ArrayBytes(MemSize num)
 		{
-			Free(_handle.handle);
+			const uint64_t bytes = static_cast<uint64_t>(sizeof(type)) * num;
+			assert(bytes < memSizeLimit);
+			return static_cast<MemSize>(bytes);
 		}
 
-	private:
-		static AllocHandle AllocateRange(MemSize rangeBytes);
-};
-
-// Scoped memory loan, useful for functions where we want to access a lot of memory quickly without making a permanent allocation
-struct CPUMemoryLoan
-{
-	CPUMemoryLoan(uint32_t loanSize)
-	{
-		mem = CPUMemory::AllocateArray<char>(loanSize);
-	}
-
-	~CPUMemoryLoan()
-	{
-		CPUMemory::Free<char>(mem.handle);
-	}
-
-	CPUMemory::ArrayAllocHandle<char> mem = { 0, CPUMemory::emptyAllocHandle };
+		static AllocHandle AllocateRange(ARENA arena, MemSize rangeBytes, uint64_t alignment);
 };

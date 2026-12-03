@@ -330,11 +330,12 @@ public:
 
 	void Finalize()
 	{
-		// Scratch memory for pipeline bindings
+		// Scratch memory for pipeline bindings, released when Finalize() returns
+		CPUMemory::ScratchScope scratch;
 		const uint32_t maxNumBindings = XPlatConstants::maxResourcesPerPipeline * XPlatConstants::maxNumPipelines;
-		auto pipelineHandleStream = CPUMemory::AllocateArray<PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>>(maxNumBindings);
-		auto variantStream = CPUMemory::AllocateArray<ResourceViews>(maxNumBindings);
-		auto idStream = CPUMemory::AllocateArray<uint32_t>(maxNumBindings);
+		auto pipelineHandleStream = CPUMemory::AllocateScratchArray<PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>>(maxNumBindings);
+		auto variantStream = CPUMemory::AllocateScratchArray<ResourceViews>(maxNumBindings);
+		auto idStream = CPUMemory::AllocateScratchArray<uint32_t>(maxNumBindings);
 
 		// Generate persistent resources, immediately bind handles to the first stage
 		// Persistent handles are discarded at the end of this scope; not 100% sure whether to keep them around (for run-time changes, like streaming), or
@@ -342,7 +343,7 @@ public:
 		// Most likely leaving for now, I can modify to support streaming/whatever when needed
 
 		const uint32_t numPersistentRequests = utilities.persistentBindingRequests.CountRequests();
-		CPUMemory::ArrayAllocHandle<BindingHandle> persistentBindingHandles = CPUMemory::AllocateArray<BindingHandle>(numPersistentRequests);
+		CPUMemory::ArrayAllocHandle<BindingHandle> persistentBindingHandles = CPUMemory::AllocateScratchArray<BindingHandle>(numPersistentRequests);
 
 		PersistentBindingIterator(persistentBindingHandles,
 			pipelineHandleStream,
@@ -352,7 +353,7 @@ public:
 
 		// Iterate per-stage bindings, apply persistent bindings to every stage, insert transitions
 		// Static array instead of dynamic for simpler code, the excess memory shouldn't be too painful hopefullyy
-		auto perStageBindingHandles = CPUMemory::AllocateArrayStatic<BindingHandle, XPlatConstants::maxResourcesPerPipeline* XPlatConstants::maxNumPipelines>();
+		auto perStageBindingHandles = CPUMemory::AllocateScratchArrayStatic<BindingHandle, XPlatConstants::maxResourcesPerPipeline* XPlatConstants::maxNumPipelines>();
 		uint32_t perStageBindingOffset = 0;
 		uint32_t stageHandleCounts[numStages] = {};
 
@@ -545,13 +546,7 @@ public:
 		ResolvePassTransitions();
 
 		finalized = true;
-
-		CPUMemory::Free(persistentBindingHandles);
-		CPUMemory::Free(perStageBindingHandles);
-		CPUMemory::Free(pipelineHandleStream);
-		CPUMemory::Free(variantStream);
-		CPUMemory::Free(idStream);
-	}
+	} // [scratch] releases the binding streams here
 
 	// Walk the passes in submission order, tracking each texture's view. Whenever a pass needs a texture in a different
 	// state than the previous pass left it in, that pass gets an entry transition. After the last pass, every texture is
