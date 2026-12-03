@@ -22,15 +22,19 @@ ComPtr<ID3D12Debug> debugLayer;
 ComPtr<ID3D12Device5> device;
 DXGI_ADAPTER_DESC1 adapterInfo;
 ComPtr<ID3D12CommandQueue> gfxQueue;
-ComPtr<IDXGISwapChain1> swapChain;
+ComPtr<IDXGISwapChain3> swapChain; // IDXGISwapChain3 for GetCurrentBackBufferIndex()
 
 // Swapchain format; should eventually make this settable on-init
 // (and allow equal support for HDR and LDR formats)
 const DXGI_FORMAT swapChainFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-// CPU/GPU sync utilities
-ComPtr<ID3D12Fence> syncGPU; // Called at the start of each frame to avoid invoking a draw before the previous frame has finished
-HANDLE				syncCPU;
+// CPU/GPU sync
+// One monotonic fence on the graphics queue. Each frame signals the next value once it's submitted, and the CPU only waits on
+// a value when it's about to reuse memory that frame was using (see FrameVersion, below). Values never go backwards, so
+// "has the GPU finished frame N" is just GetCompletedValue() >= N
+ComPtr<ID3D12Fence> frameFence;
+HANDLE frameFenceEvent = nullptr;
+uint64_t nextFenceValue = 1; // 0 is the fence's initial value, so it means "nothing to wait for"
 
 // Variant-agnostic resource type; allows packing abstract resources together and smoothly supporting multiple views/resource)
 // (=> filling in some indirection buffers & adding a supported variant + variant offset)
@@ -92,7 +96,10 @@ enum class BINDLESS_VIEW_KIND : uint8_t
 
 struct FrameDescriptorDomain
 {
-	ComPtr<ID3D12DescriptorHeap> heap;
+	// One copy of the heap per frame version. The copies hold the same descriptors at the same slots, except for versioned
+	// (CPU-written) resources, whose descriptors point at that version's copy of the data. Shaders never see the difference:
+	// a slot index means the same thing in every copy, and each frame binds its own version's heap
+	ComPtr<ID3D12DescriptorHeap> heaps[XPlatConstants::numFramesInFlight];
 	ComPtr<ID3D12RootSignature> rootSig;
 
 	// Which (resource, view) each descriptor slot holds, for de-duplicating views across stages
@@ -106,7 +113,10 @@ struct FrameDescriptorDomain
 
 	void Reset()
 	{
-		heap.Reset();
+		for (ComPtr<ID3D12DescriptorHeap>& heap : heaps)
+		{
+			heap.Reset();
+		}
 		rootSig.Reset();
 		numDescriptors = 0;
 	}
@@ -185,8 +195,8 @@ uint32_t numInputLayouts = 0;
 D3D12_PRIMITIVE_TOPOLOGY gfx_topologies[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumGfxShaders] = {};
 
 // Command-lists
+// Command lists themselves aren't versioned (a list can be reset as soon as it's been submitted); their allocators are, see FrameVersion
 ComPtr<ID3D12GraphicsCommandList> cmdLists[XPlatConstants::maxNumPipelines]; // Need to implement work submission (+ gpu memory management) interfaces
-ComPtr<ID3D12CommandAllocator> cmdAllocators[XPlatConstants::maxNumPipelines];
 bool cmdListsOpen[XPlatConstants::maxNumPipelines];
 
 uint32_t numCmdLists = 0;
@@ -229,26 +239,30 @@ D3D12_STATIC_SAMPLER_DESC staticSamplers[DXWrapper::STATIC_SAMPLERS::NUM_STATIC_
 // Use a null stencil (writes nothing, never passes the stencil test) for faces intended to be culled by the rasterizer on graphics pipelines
 D3D12_DEPTH_STENCILOP_DESC nullStencil;
 
-// Background command-list/allocator; used for resource marshalling & other tasks we want to resolve before each frame executes without intruding on the user-facing
-// frame graph
+// Background command-list; used for resource marshalling & other tasks we want to resolve before each frame executes without intruding on the user-facing
+// frame graph. Its allocator is per frame version (see FrameVersion)
 ComPtr<ID3D12GraphicsCommandList4> bgCmdList;
-ComPtr<ID3D12CommandAllocator> bgCmdAlloc;
 
 constexpr uint32_t maxTmpResources = XPlatConstants::maxResourcesPerPipeline * XPlatConstants::maxNumPipelines;
-ComPtr<ID3D12Resource> tmpResrcPool[maxTmpResources]; // Background, short-term resource used for background copies (e.g. resource initialization through the upload heap)
-uint32_t numTmpResources = 0; // Temporary counter, reset every frame
 
-// Background GPU memory buffers + offsets within each buffer
+// Persistent GPU memory, placed into linearly (never rewound)
+// The upload heap holds CPU-written resources that live as long as the app (cbuffers, one copy per frame version); the GPU-only heap holds everything else.
+// Short-lived staging memory (uploads, readbacks) lives in each FrameVersion instead, so it can be rewound once the GPU is done with it
 enum HEAP_TYPES
 {
 	UPLOAD_HEAP,
-	DOWNLOAD_HEAP,
 	GPU_ONLY_HEAP,
 	NUM_HEAP_TYPES
 };
 
 constexpr uint32_t maxBytesPerHeap = 1024 * 1024 * 112; // 112MB heaps, to fit entirely on chip memory for laptops - feasible? no idea :D but curious to try
-constexpr uint32_t maxResourceBytes = maxBytesPerHeap * NUM_HEAP_TYPES;
+
+// Per-version staging memory. Startup uploads (geometry, textures, PRNG streams...) all land in the first version, so staging gets a full heap's worth;
+// readbacks are debug-only, so the versions split one heap's worth between them (the same total as the old single download heap)
+constexpr uint32_t stagingBytesPerVersion = maxBytesPerHeap;
+constexpr uint32_t readbackBytesPerVersion = maxBytesPerHeap / XPlatConstants::numFramesInFlight;
+
+constexpr uint32_t maxResourceBytes = (maxBytesPerHeap * NUM_HEAP_TYPES) + ((stagingBytesPerVersion + readbackBytesPerVersion) * XPlatConstants::numFramesInFlight);
 
 // Total RHI usage is assumed to be total resource usage + 10MB worth of descriptors/shaders/etc (hopefully plenty)
 constexpr uint32_t nonResourceBytesEstimated = 10 * 1024 * 1024;
@@ -311,18 +325,98 @@ uint32_t numTextureUploadEvents = 0;
 
 // Deferred readback metadata; the mirror of the upload events above
 // Copies are recorded on the background cmd-list in PresentLastFrame (so they see this frame's results), and resolved
-// into client memory after that function's GPU sync
+// into client memory once the GPU has finished that frame (when its FrameVersion is next reused)
 struct BufferReadbackEvent
 {
 	uint32_t srcResrcNdx; // Index into [resources]
-	ComPtr<ID3D12Resource> stagingResrc; // Temporary resource in the download heap (also held by [tmpResrcPool])
+	ComPtr<ID3D12Resource> stagingResrc; // Temporary resource in the version's readback heap (also held by its [tmpResrcPool])
 	uint64_t numBytes; // Bytes to copy back; min(source width, destination length)
 	CPUMemory::ByteSpan dst; // Resolved to a pointer only when the copy completes, since CPUMemory can move data before then
 	bool* onComplete;
 };
 
-BufferReadbackEvent bufferReadbackEvents[maxTmpResources] = {};
-uint32_t numBufferReadbackEvents = 0;
+// Frame versioning
+// The CPU records frame N+1 while the GPU is still working on frame N, so anything the CPU writes or recycles every frame needs
+// one copy per frame in flight: command allocators, staging memory, temporary resources, readbacks, and CPU-written resources (cbuffers).
+// Frames cycle through the versions in order. Before a version is reused, the CPU waits on the fence value its last frame signalled,
+// which (with two versions) is the frame before the one that just finished recording - usually long done
+struct FrameVersion
+{
+	uint64_t fenceValue = 0; // Signalled after the last frame that used this version; 0 if it hasn't been used yet
+
+	ComPtr<ID3D12CommandAllocator> bgCmdAlloc;
+	ComPtr<ID3D12CommandAllocator> cmdAllocators[XPlatConstants::maxNumPipelines]; // One per command list (see CreateCmdList)
+
+	ComPtr<ID3D12Heap> stagingHeap; // Upload-type heap for staging buffers that copy data into GPU-only resources
+	uint64_t stagingOffset = 0;
+
+	ComPtr<ID3D12Heap> readbackHeap; // Readback-type heap for copying GPU data back to the CPU
+	uint64_t readbackOffset = 0;
+
+	ComPtr<ID3D12Resource> tmpResrcPool[maxTmpResources]; // Short-term resources (staging buffers, AS scratch), released when the version is reused
+	uint32_t numTmpResources = 0;
+
+	BufferReadbackEvent readbacks[maxTmpResources] = {};
+	uint32_t numReadbacks = 0;
+};
+
+FrameVersion frameVersions[XPlatConstants::numFramesInFlight];
+uint32_t currVersion = 0;
+
+// Reserve the next short-term resource slot in the current version
+static ComPtr<ID3D12Resource>& AcquireTmpResource()
+{
+	FrameVersion& version = frameVersions[currVersion];
+	assert(version.numTmpResources < maxTmpResources);
+	return version.tmpResrcPool[version.numTmpResources++];
+}
+
+// Fence helpers
+static uint64_t SignalQueue()
+{
+	const uint64_t value = nextFenceValue++;
+	const HRESULT hr = gfxQueue->Signal(frameFence.Get(), value);
+	assert(SUCCEEDED(hr));
+	return value;
+}
+
+static void WaitForFenceValue(uint64_t value)
+{
+	if (frameFence->GetCompletedValue() < value)
+	{
+		const HRESULT hr = frameFence->SetEventOnCompletion(value, frameFenceEvent);
+		assert(SUCCEEDED(hr));
+		WaitForSingleObject(frameFenceEvent, INFINITE);
+	}
+}
+
+static void WaitForGPUIdle()
+{
+	WaitForFenceValue(SignalQueue());
+}
+
+static ComPtr<ID3D12Heap> CreateResourceHeap(D3D12_HEAP_TYPE type, uint64_t sizeInBytes)
+{
+	D3D12_HEAP_DESC heapDesc = {};
+	heapDesc.SizeInBytes = sizeInBytes;
+	heapDesc.Properties.Type = type;
+	heapDesc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+	heapDesc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN; // Not enough information about target hardware to decide this
+	heapDesc.Properties.CreationNodeMask = 0; // No multi-gpu support in DXRSandbox
+	heapDesc.Properties.VisibleNodeMask = 0; // No multi-gpu support in DXRSandbox
+	heapDesc.Alignment = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT; // 4MB alignment will fit 64KB resources, and this allows casual MSAA support with a relatively small overhead
+
+	heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES;
+	if (type == D3D12_HEAP_TYPE_DEFAULT)
+	{
+		heapDesc.Flags |= D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS;
+	}
+
+	ComPtr<ID3D12Heap> heap;
+	const HRESULT hr = device->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap));
+	assert(SUCCEEDED(hr));
+	return heap;
+}
 
 static bool vsyncActive = false;
 bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, bool vsynced)
@@ -407,54 +501,50 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 	swapChainDesc.Flags = vsynced ? 0 : DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING; // Disabling vsync might be needed for hardware-sync systems like
 	// G-Sync or Freesync (also for performance debugging/verification)
 
-	D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_12_1;
+	Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain1 = nullptr;
 	hr = dxgiBuilder->CreateSwapChainForHwnd(gfxQueue.Get(), // Not actually the device pointer; see: https://docs.microsoft.com/en-us/windows/desktop/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd
 		hwnd,
 		&swapChainDesc,
 		nullptr,
 		nullptr,
-		&swapChain);
+		&swapChain1);
 	assert(SUCCEEDED(hr));
+	hr = swapChain1.As(&swapChain);
+	assert(SUCCEEDED(hr));
+	currBackBuffer = static_cast<uint8_t>(swapChain->GetCurrentBackBufferIndex());
 
-	// Create cpu/gpu synchronization fences + events
-	device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(syncGPU), (void**)&syncGPU); // Fences alternate between [1] and [0] on synchronization
-	syncGPU->Signal(0); // Initialize GPU fence to zero (ready for work)
-	syncCPU = CreateEvent(NULL, FALSE, FALSE, L"Waiting for core rendering work");
+	// CPU/GPU synchronization: one monotonic fence + an event to sleep on while waiting for it
+	hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&frameFence));
+	assert(SUCCEEDED(hr));
+	frameFenceEvent = CreateEvent(NULL, FALSE, FALSE, L"Waiting for a frame version to retire");
+	assert(frameFenceEvent != nullptr);
 
-	// Allocate background command-list/allocator + memory-management interfaces
+	// Per-version allocators + staging memory
 	////////////////////////////////////////////////////////////////////////////
 
-	// Background command list/allocator
-	device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&bgCmdAlloc));
-	device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, bgCmdAlloc.Get(), nullptr, IID_PPV_ARGS(&bgCmdList));
-	bgCmdList->Close();
-	bgCmdList->SetName(L"RHI (DX) background command list");
-	bgCmdList->Reset(bgCmdAlloc.Get(), nullptr); // Open by default, close on work submission (regardless of whether the cmd-list was used or not)
-
-	// Memory-management interfaces
-	for (uint32_t i = 0; i < HEAP_TYPES::NUM_HEAP_TYPES; i++)
+	for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
 	{
-		D3D12_HEAP_DESC heapDesc;
-		heapDesc.SizeInBytes = maxBytesPerHeap;
-		heapDesc.Properties.Type = (i == HEAP_TYPES::UPLOAD_HEAP) ? D3D12_HEAP_TYPE::D3D12_HEAP_TYPE_UPLOAD :
-			(i == HEAP_TYPES::DOWNLOAD_HEAP) ? D3D12_HEAP_TYPE::D3D12_HEAP_TYPE_READBACK :
-			/*(i == HEAP_TYPES::GPU_ONLY_HEAP) ? */D3D12_HEAP_TYPE::D3D12_HEAP_TYPE_DEFAULT;
+		FrameVersion& version = frameVersions[v];
+		hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&version.bgCmdAlloc));
+		assert(SUCCEEDED(hr));
 
-		heapDesc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-		heapDesc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN; // Not enough information about target hardware to decide this
-		heapDesc.Properties.CreationNodeMask = 0; // No multi-gpu support in DXRSandbox
-		heapDesc.Properties.VisibleNodeMask = 0; // No multi-gpu support in DXRSandbox
-		heapDesc.Alignment = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT; // 4MB alignment will fit 64KB resources, and this allows casual MSAA support with a relatively small overhead
-
-		heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES;
-		if (i == HEAP_TYPES::GPU_ONLY_HEAP)
-		{
-			heapDesc.Flags |= D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS;
-		}
-
-		device->CreateHeap(&heapDesc, IID_PPV_ARGS(&resourceHeaps[i]));
-		heapOffsets[i] = 0; // Probably unnecessary, but good for peace-of-mind
+		version.stagingHeap = CreateResourceHeap(D3D12_HEAP_TYPE_UPLOAD, stagingBytesPerVersion);
+		version.readbackHeap = CreateResourceHeap(D3D12_HEAP_TYPE_READBACK, readbackBytesPerVersion);
+		version.stagingOffset = 0;
+		version.readbackOffset = 0;
+		version.fenceValue = 0;
 	}
+	currVersion = 0;
+
+	// Background command list; starts open on the first version's allocator, and is reopened on whichever version is current after every submission
+	device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frameVersions[0].bgCmdAlloc.Get(), nullptr, IID_PPV_ARGS(&bgCmdList));
+	bgCmdList->SetName(L"RHI (DX) background command list");
+
+	// Persistent memory
+	resourceHeaps[UPLOAD_HEAP] = CreateResourceHeap(D3D12_HEAP_TYPE_UPLOAD, maxBytesPerHeap);
+	resourceHeaps[GPU_ONLY_HEAP] = CreateResourceHeap(D3D12_HEAP_TYPE_DEFAULT, maxBytesPerHeap);
+	heapOffsets[UPLOAD_HEAP] = 0;
+	heapOffsets[GPU_ONLY_HEAP] = 0;
 
 	// Descriptor-heap & descriptor-heap pointer setup
 	// Lots of duplicate code here - good case for a helper function
@@ -530,6 +620,9 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 
 void DXWrapper::Deinit()
 {
+	// Nothing can be released while the GPU might still be using it
+	WaitForGPUIdle();
+
 	// Release resources
 	for (uint32_t i = 0; i < XPlatConstants::maxNumPipelines; i++)
 	{
@@ -574,23 +667,46 @@ void DXWrapper::Deinit()
 
 		// Release external work submission interfaces
 		cmdLists[i].Reset();
-		cmdAllocators[i].Reset();
 	}
 
 	// Release background work submission interfaces
 	bgCmdList.Reset();
-	bgCmdAlloc.Reset();
 
-	// Release temporary resources
-	for (uint32_t i = 0; i < numTmpResources; i++)
+	// Release per-version allocators, staging memory + temporary resources
+	for (FrameVersion& version : frameVersions)
 	{
-		tmpResrcPool[i].Reset();
+		for (uint32_t i = 0; i < version.numTmpResources; i++)
+		{
+			version.tmpResrcPool[i].Reset();
+		}
+		version.numTmpResources = 0;
+
+		for (uint32_t i = 0; i < version.numReadbacks; i++)
+		{
+			version.readbacks[i].stagingResrc.Reset();
+		}
+		version.numReadbacks = 0;
+
+		for (ComPtr<ID3D12CommandAllocator>& alloc : version.cmdAllocators)
+		{
+			alloc.Reset();
+		}
+		version.bgCmdAlloc.Reset();
+		version.stagingHeap.Reset();
+		version.readbackHeap.Reset();
+	}
+
+	for (ComPtr<ID3D12Heap>& heap : resourceHeaps)
+	{
+		heap.Reset();
 	}
 
 	// Release core interfaces
 	gfxQueue.Reset();
 	swapChain.Reset();
-	syncGPU.Reset();
+	frameFence.Reset();
+	CloseHandle(frameFenceEvent);
+	frameFenceEvent = nullptr;
 	debugLayer.Reset();
 	device.Reset();
 }
@@ -762,8 +878,12 @@ static void InitFrameDescriptorDomain(FrameDescriptorDomain& domain)
 	heapDesc.NumDescriptors = maxResources; // Generous; every resource in the RHI could have a view in one frame
 	heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 	heapDesc.NodeMask = 0; // No plans for multi-adapter support ^_^'
-	HRESULT hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&domain.heap));
-	assert(SUCCEEDED(hr));
+	HRESULT hr = S_OK;
+	for (ComPtr<ID3D12DescriptorHeap>& heap : domain.heaps)
+	{
+		hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap));
+		assert(SUCCEEDED(hr));
+	}
 	domain.numDescriptors = 0;
 
 	// Root signature: just root constants (descriptor indices + small per-dispatch values) in b0, and the static samplers in s0/s1.
@@ -822,9 +942,9 @@ static DescriptorSlot AcquireDescriptorSlot(FrameDescriptorDomain& domain, uint6
 	return { slot, true };
 }
 
-static D3D12_CPU_DESCRIPTOR_HANDLE DescriptorSlotCPUHandle(const FrameDescriptorDomain& domain, uint32_t slot)
+static D3D12_CPU_DESCRIPTOR_HANDLE DescriptorSlotCPUHandle(const FrameDescriptorDomain& domain, uint32_t version, uint32_t slot)
 {
-	D3D12_CPU_DESCRIPTOR_HANDLE h = domain.heap->GetCPUDescriptorHandleForHeapStart();
+	D3D12_CPU_DESCRIPTOR_HANDLE h = domain.heaps[version]->GetCPUDescriptorHandleForHeapStart();
 	h.ptr += (SIZE_T)slot * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	return h;
 }
@@ -833,10 +953,12 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 {
 	assert(frameID < XPlatConstants::maxNumFrames);
 	FrameDescriptorDomain& domain = frameDescriptorDomains[frameID];
-	if (domain.heap == nullptr)
+	if (domain.heaps[0] == nullptr)
 	{
 		InitFrameDescriptorDomain(domain);
 	}
+
+	// New descriptors are written into every version's heap at the same slot (see FrameDescriptorDomain)
 
 	// Binding metadata, exported back to the pipeline so it can hand descriptor indices to shaders
 	BindingMetadata metadata = {};
@@ -847,7 +969,8 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 		metadata.numResources++;
 	};
 
-	// Constant buffer (one per frame, shared by every stage, so it ends up with one descriptor)
+	// Constant buffer (one per frame, shared by every stage, so it ends up with one descriptor slot)
+	// Cbuffers are versioned: each heap copy's CBV points at that version's copy of the data
 	if (bindList.cbufferEnabled)
 	{
 		const uint64_t ndx = bindList.cbuffer.index;
@@ -855,10 +978,14 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 		const uint32_t slot = d.slot;
 		if (d.isNew)
 		{
-			D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
-			cbvDesc.BufferLocation = GetGPUAddress(bindList.cbuffer);
-			cbvDesc.SizeInBytes = GetCBufferStride(bindList.cbuffer);
-			device->CreateConstantBufferView(&cbvDesc, DescriptorSlotCPUHandle(domain, slot));
+			const uint32_t stride = GetCBufferStride(bindList.cbuffer);
+			for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+			{
+				D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
+				cbvDesc.BufferLocation = GetGPUAddress(bindList.cbuffer) + (static_cast<uint64_t>(v) * stride);
+				cbvDesc.SizeInBytes = stride;
+				device->CreateConstantBufferView(&cbvDesc, DescriptorSlotCPUHandle(domain, v, slot));
+			}
 		}
 		record(ndx, slot);
 	}
@@ -882,7 +1009,10 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; // All textures are currently 2D, though that might change in the future
 				uavDesc.Texture2D.MipSlice = 0;
 				uavDesc.Texture2D.PlaneSlice = 0;
-				device->CreateUnorderedAccessView(resources[ndx].resrc.Get(), nullptr, &uavDesc, DescriptorSlotCPUHandle(domain, slot));
+				for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+				{
+					device->CreateUnorderedAccessView(resources[ndx].resrc.Get(), nullptr, &uavDesc, DescriptorSlotCPUHandle(domain, v, slot));
+				}
 			}
 			record(ndx, slot);
 			rwTextureCounter++;
@@ -902,7 +1032,10 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 				uavDesc.Buffer.StructureByteStride = structBufferData[ndx].stride;
 				uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE; // No bytebuffers in DXRSandbox yet
 				uavDesc.Buffer.CounterOffsetInBytes = 0; // No counter resources (append/consume buffers) in DXRSandbox atm
-				device->CreateUnorderedAccessView(resources[ndx].resrc.Get(), nullptr, &uavDesc, DescriptorSlotCPUHandle(domain, slot));
+				for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+				{
+					device->CreateUnorderedAccessView(resources[ndx].resrc.Get(), nullptr, &uavDesc, DescriptorSlotCPUHandle(domain, v, slot));
+				}
 			}
 			record(ndx, slot);
 			structBufferCounter++;
@@ -922,7 +1055,10 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 				srvDesc.Texture2D.MostDetailedMip = 0;
 				srvDesc.Texture2D.PlaneSlice = 0;
 				srvDesc.Texture2D.ResourceMinLODClamp = 0;
-				device->CreateShaderResourceView(resources[ndx].resrc.Get(), &srvDesc, DescriptorSlotCPUHandle(domain, slot));
+				for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+				{
+					device->CreateShaderResourceView(resources[ndx].resrc.Get(), &srvDesc, DescriptorSlotCPUHandle(domain, v, slot));
+				}
 			}
 			record(ndx, slot);
 			readOnlyTextureCounter++;
@@ -942,7 +1078,10 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
 			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			srvDesc.RaytracingAccelerationStructure.Location = GetGPUAddress<D3D_ACCELSTRUCT_TLAS>(bindList.topLevelAS);
-			device->CreateShaderResourceView(nullptr, &srvDesc, DescriptorSlotCPUHandle(domain, slot)); // AS SRVs take their address from the desc, and the resource must be null
+			for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+			{
+				device->CreateShaderResourceView(nullptr, &srvDesc, DescriptorSlotCPUHandle(domain, v, slot)); // AS SRVs take their address from the desc, and the resource must be null
+			}
 		}
 		record(ndx, slot);
 	}
@@ -1213,19 +1352,20 @@ bool DXWrapper::ScheduleReadback(LPCWSTR name, CPUMemory::ByteSpan dst, bool* on
 	stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 	stagingDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
+	FrameVersion& version = frameVersions[currVersion];
 	const uint64_t alignedFootprint = AlignResrcFootprint(stagingDesc.Width, stagingDesc.Alignment);
-	assert((heapOffsets[DOWNLOAD_HEAP] + alignedFootprint) <= maxBytesPerHeap && "Download heap is full; schedule fewer readbacks per frame");
-	assert(numTmpResources != maxTmpResources);
-	assert(numBufferReadbackEvents != maxTmpResources);
+	assert((version.readbackOffset + alignedFootprint) <= readbackBytesPerVersion && "Readback heap is full; schedule fewer readbacks per frame");
+	assert(version.numReadbacks != maxTmpResources);
 
 	// Readback-heap resources must start (and stay) in COPY_DEST
-	HRESULT hr = device->CreatePlacedResource(resourceHeaps[DOWNLOAD_HEAP].Get(), heapOffsets[DOWNLOAD_HEAP], &stagingDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tmpResrcPool[numTmpResources]));
+	ComPtr<ID3D12Resource>& staging = AcquireTmpResource();
+	HRESULT hr = device->CreatePlacedResource(version.readbackHeap.Get(), version.readbackOffset, &stagingDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&staging));
 	assert(SUCCEEDED(hr));
-	tmpResrcPool[numTmpResources]->SetName(L"readbackStaging");
+	staging->SetName(L"readbackStaging");
 
-	BufferReadbackEvent& event = bufferReadbackEvents[numBufferReadbackEvents];
+	BufferReadbackEvent& event = version.readbacks[version.numReadbacks];
 	event.srcResrcNdx = resrcNdx;
-	event.stagingResrc = tmpResrcPool[numTmpResources];
+	event.stagingResrc = staging;
 	event.numBytes = std::min<uint64_t>(srcDesc.Width, static_cast<uint64_t>(dstBytes));
 	event.dst = dst;
 	event.onComplete = onComplete;
@@ -1234,56 +1374,55 @@ bool DXWrapper::ScheduleReadback(LPCWSTR name, CPUMemory::ByteSpan dst, bool* on
 		*onComplete = false;
 	}
 
-	heapOffsets[DOWNLOAD_HEAP] += alignedFootprint;
-	numTmpResources++;
-	numBufferReadbackEvents++;
+	version.readbackOffset += alignedFootprint;
+	version.numReadbacks++;
 
 	return true;
 }
 
 // Record pending readback copies on the background cmd-list: UAV -> COPY_SOURCE, copy, COPY_SOURCE -> UAV
 // Returns true if anything was recorded
-static bool RecordReadbacks()
+static bool RecordReadbacks(FrameVersion& version)
 {
-	if (numBufferReadbackEvents == 0)
+	if (version.numReadbacks == 0)
 	{
 		return false;
 	}
 
 	D3D12_RESOURCE_BARRIER barriers[maxTmpResources] = {};
-	for (uint32_t i = 0; i < numBufferReadbackEvents; i++)
+	for (uint32_t i = 0; i < version.numReadbacks; i++)
 	{
 		barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		barriers[i].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-		barriers[i].Transition.pResource = resources[bufferReadbackEvents[i].srcResrcNdx].resrc.Get();
+		barriers[i].Transition.pResource = resources[version.readbacks[i].srcResrcNdx].resrc.Get();
 		barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 		barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
 	}
-	bgCmdList->ResourceBarrier(numBufferReadbackEvents, barriers);
+	bgCmdList->ResourceBarrier(version.numReadbacks, barriers);
 
-	for (uint32_t i = 0; i < numBufferReadbackEvents; i++)
+	for (uint32_t i = 0; i < version.numReadbacks; i++)
 	{
-		const BufferReadbackEvent& event = bufferReadbackEvents[i];
+		const BufferReadbackEvent& event = version.readbacks[i];
 		bgCmdList->CopyBufferRegion(event.stagingResrc.Get(), 0, resources[event.srcResrcNdx].resrc.Get(), 0, event.numBytes);
 	}
 
-	for (uint32_t i = 0; i < numBufferReadbackEvents; i++)
+	for (uint32_t i = 0; i < version.numReadbacks; i++)
 	{
 		barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
 		barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	}
-	bgCmdList->ResourceBarrier(numBufferReadbackEvents, barriers);
+	bgCmdList->ResourceBarrier(version.numReadbacks, barriers);
 
 	return true;
 }
 
-// Copy completed readbacks into client memory; only valid after the GPU sync that follows RecordReadbacks()
-static void ResolveReadbacks()
+// Copy completed readbacks into client memory; only valid once the GPU has finished the frame that recorded them
+static void ResolveReadbacks(FrameVersion& version)
 {
-	for (uint32_t i = 0; i < numBufferReadbackEvents; i++)
+	for (uint32_t i = 0; i < version.numReadbacks; i++)
 	{
-		BufferReadbackEvent& event = bufferReadbackEvents[i];
+		BufferReadbackEvent& event = version.readbacks[i];
 
 		D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(event.numBytes) };
 		void* mapped = nullptr;
@@ -1305,24 +1444,36 @@ static void ResolveReadbacks()
 		event.stagingResrc.Reset();
 	}
 
-	numBufferReadbackEvents = 0;
+	version.numReadbacks = 0;
 }
 
-void DXWrapper::UpdateCBufferData(DataHandle<D3D_CBUFFER> handle, CPUMemory::ByteSpan data)
+// Write [data] into one version's copy of a cbuffer
+static void WriteCBufferVersion(uint64_t resrcNdx, uint32_t version, CPUMemory::ByteSpan data)
 {
 	CPUMemory::MemSize srcLength = 0;
 	void* srcAddr = data.Bytes(srcLength);
 
-	D3D12_RANGE readRange = {};
-	void* copyDst = nullptr;
+	const uint64_t stride = cbufferStrides[resrcNdx];
+	assert(srcLength <= stride && "Cbuffer update is larger than the cbuffer");
+	const uint64_t offset = version * stride;
 
+	D3D12_RANGE readRange = {}; // The CPU reads nothing
 	D3D12_RANGE writeRange;
-	writeRange.Begin = 0;
-	writeRange.End = static_cast<SIZE_T>(srcLength);
+	writeRange.Begin = static_cast<SIZE_T>(offset);
+	writeRange.End = static_cast<SIZE_T>(offset + srcLength);
 
-	resources[handle.index].resrc->Map(0, &readRange, &copyDst);
-	memcpy(copyDst, srcAddr, srcLength);
-	resources[handle.index].resrc->Unmap(0, &writeRange); // Not sure about scheduling these hmmmm - might want to queue between frames
+	uint8_t* mapped = nullptr;
+	const HRESULT hr = resources[resrcNdx].resrc->Map(0, &readRange, reinterpret_cast<void**>(&mapped));
+	assert(SUCCEEDED(hr));
+	memcpy(mapped + offset, srcAddr, srcLength);
+	resources[resrcNdx].resrc->Unmap(0, &writeRange);
+}
+
+// Writes go to the current frame version's copy, which the GPU isn't using: the CPU waited for that version to retire
+// before starting this frame (see PresentLastFrame)
+void DXWrapper::UpdateCBufferData(DataHandle<D3D_CBUFFER> handle, CPUMemory::ByteSpan data)
+{
+	WriteCBufferVersion(handle.index, currVersion, data);
 }
 
 // Shader file processing helpers
@@ -1782,11 +1933,14 @@ ComPtr<ID3D12Resource> AllocASResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_
 {
 	switch (asAllocSettings)
 	{
-		// Temporary placed resource (placed into tmpResrcPool)
+		// Temporary placed resource (held by the current frame version's tmpResrcPool until the GPU is done with it)
+		// Pre-existing issue, for the stage 2 AS rework: scratch is placed at the GPU-only heap's current offset without advancing it,
+		// so it overlaps whatever is placed next
 	case AS_ALLOC_OPTIONS::SCRATCH:
 	{
-		device->CreatePlacedResource(resourceHeaps[GPU_ONLY_HEAP].Get(), heapOffsets[GPU_ONLY_HEAP], &desc, initState, clearVal, IID_PPV_ARGS(&tmpResrcPool[numTmpResources]));
-		return tmpResrcPool[numTmpResources];
+		ComPtr<ID3D12Resource>& scratch = AcquireTmpResource();
+		device->CreatePlacedResource(resourceHeaps[GPU_ONLY_HEAP].Get(), heapOffsets[GPU_ONLY_HEAP], &desc, initState, clearVal, IID_PPV_ARGS(&scratch));
+		return scratch;
 	}
 
 	// Regular placed default resources ^_^
@@ -1845,6 +1999,13 @@ void PlaceResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3
 		if (!cbuffer)
 		{
 			const uint32_t numUploads = numBufferUploadEvents + numTextureUploadEvents;
+
+			// Staging buffers live in the current frame version's staging heap, and are released (and the heap rewound) once
+			// the GPU has finished that version's frame, which includes the copy recorded below
+			FrameVersion& version = frameVersions[currVersion];
+			ComPtr<ID3D12Resource>& staging = AcquireTmpResource();
+			const uint64_t stagingFootprint = AlignResrcFootprint(resrcFootprint, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+			assert((version.stagingOffset + stagingFootprint) <= stagingBytesPerVersion && "Staging heap is full; upload less data per frame (or raise stagingBytesPerVersion)");
 			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
 			{
 				// Create linear buffer on staging heap
@@ -1856,14 +2017,14 @@ void PlaceResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3
 				desc.Width = resrcFootprint;
 				desc.Height = 1;
 				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-				device->CreatePlacedResource(resourceHeaps[UPLOAD_HEAP].Get(), heapOffsets[UPLOAD_HEAP], &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, clearVal, IID_PPV_ARGS(&tmpResrcPool[numTmpResources]));
+				device->CreatePlacedResource(version.stagingHeap.Get(), version.stagingOffset, &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, clearVal, IID_PPV_ARGS(&staging));
 				memcpy(&desc, &_inDesc, sizeof(decltype(desc)));
 
 				// Upload source data
 				void* memMap = nullptr;
-				tmpResrcPool[numTmpResources]->Map(0, &readRange, &memMap);
+				staging->Map(0, &readRange, &memMap);
 				CPUMemory::CopyData(srcData, memMap);
-				tmpResrcPool[numTmpResources]->Unmap(0, &writeRange);
+				staging->Unmap(0, &writeRange);
 
 				// Create on download heap
 				device->CreatePlacedResource(resourceHeaps[GPU_ONLY_HEAP].Get(), heapOffsets[GPU_ONLY_HEAP], &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_COPY_DEST, clearVal, IID_PPV_ARGS(&resources[resrcOffset].resrc));
@@ -1881,7 +2042,7 @@ void PlaceResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3
 				copySrc.PlacedFootprint.Footprint.Format = desc.Format;
 				copySrc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(desc.Width * getTextureFormatSize(desc.Format));
 				copySrc.PlacedFootprint.Offset = 0; // No support for mips/other subresources atm
-				copySrc.pResource = tmpResrcPool[numTmpResources].Get();
+				copySrc.pResource = staging.Get();
 				copySrc.SubresourceIndex = 0;
 				copySrc.Type = D3D12_TEXTURE_COPY_TYPE::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 
@@ -1905,16 +2066,16 @@ void PlaceResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3
 				// Somewhat concermed and considering using committed resources here - temp data on placed resources could quickly cause fragmentation
 				const auto resrcFlags = desc.Flags; // Cache flags, we have to zero them for temp allocs
 				desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-				HRESULT success = device->CreatePlacedResource(resourceHeaps[UPLOAD_HEAP].Get(), heapOffsets[UPLOAD_HEAP], &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, clearVal, IID_PPV_ARGS(&tmpResrcPool[numTmpResources]));
+				HRESULT success = device->CreatePlacedResource(version.stagingHeap.Get(), version.stagingOffset, &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, clearVal, IID_PPV_ARGS(&staging));
 				assert(success == S_OK);
 
 				memcpy(&desc.Flags, &resrcFlags, sizeof(decltype(desc.Flags)));
 
 				// Upload source data
 				void* memMap = nullptr;
-				tmpResrcPool[numTmpResources]->Map(0, &readRange, &memMap);
+				staging->Map(0, &readRange, &memMap);
 				CPUMemory::CopyData(srcData, memMap);
-				tmpResrcPool[numTmpResources]->Unmap(0, &writeRange);
+				staging->Unmap(0, &writeRange);
 
 				// Create on download heap
 				success = device->CreatePlacedResource(resourceHeaps[GPU_ONLY_HEAP].Get(), heapOffsets[GPU_ONLY_HEAP], &desc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_COPY_DEST, clearVal, IID_PPV_ARGS(&resources[resrcOffset].resrc));
@@ -1922,7 +2083,7 @@ void PlaceResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3
 
 				// Copy from upload to download
 				bufferUploadEvents[numBufferUploadEvents].dstResrc = resources[resrcOffset].resrc.Get();
-				bufferUploadEvents[numBufferUploadEvents].srcResrc = tmpResrcPool[numTmpResources].Get();
+				bufferUploadEvents[numBufferUploadEvents].srcResrc = staging.Get();
 				bufferUploadEvents[numBufferUploadEvents].resrcFootprint = resrcFootprint;
 				numBufferUploadEvents++;
 			}
@@ -1938,13 +2099,9 @@ void PlaceResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3
 			uploadBarriers[numUploads] = barrier;
 
 			// Increment heap offsets
-			const uint64_t alignedFootprint = AlignResrcFootprint(resrcFootprint, desc.Alignment);
-			heapOffsets[UPLOAD_HEAP] += alignedFootprint;
-			heapOffsets[GPU_ONLY_HEAP] += alignedFootprint;
+			version.stagingOffset += stagingFootprint;
+			heapOffsets[GPU_ONLY_HEAP] += AlignResrcFootprint(resrcFootprint, desc.Alignment);
 
-			// Select the next available short-term resource, assert if we've used too many
-			assert(numTmpResources != maxTmpResources);
-			numTmpResources++;
 		}
 		else
 		{
@@ -2037,7 +2194,8 @@ DXWrapper::DataHandle<D3D_CBUFFER> DXWrapper::GenerateConstantBuffer(uint32_t fo
 	D3D12_RESOURCE_DESC resrcDesc;
 	resrcDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
 	resrcDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-	resrcDesc.Width = AlignResrcFootprint(footprint, 256);
+	const uint64_t stride = AlignResrcFootprint(footprint, 256); // One copy of the cbuffer's data, CBV-aligned
+	resrcDesc.Width = stride * XPlatConstants::numFramesInFlight; // One copy per frame version (see FrameVersion), so the CPU never writes data the GPU is reading
 	resrcDesc.Height = 1;
 	resrcDesc.DepthOrArraySize = 1; // No support for array resources atm
 	resrcDesc.MipLevels = 1;
@@ -2051,10 +2209,20 @@ DXWrapper::DataHandle<D3D_CBUFFER> DXWrapper::GenerateConstantBuffer(uint32_t fo
 	// Force GENERIC_READ resource state rather than VERTEX_AND_CONSTANT_BUFFER, since we place cbuffers in the upload heap for convenience
 	// (which only accepts D3D12_RESOURCE_STATE_GENERIC_READ for regular, non-reserved resources)
 	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
-	PlaceResource(resrcDesc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, resrcDesc.Width, true, srcData, resrcOffset);
+	PlaceResource(resrcDesc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, resrcDesc.Width, true, CPUMemory::EmptyByteSpan(), resrcOffset);
 	resources[resrcOffset].curr_variant = ResourceViews::CBUFFER;
 	resources[resrcOffset].is_variant_supported[(uint32_t)ResourceViews::CBUFFER] = true;
-	cbufferStrides[resrcOffset] = static_cast<uint32_t>(resrcDesc.Width);
+	cbufferStrides[resrcOffset] = static_cast<uint32_t>(stride);
+
+	// Initial data goes into every version
+	if (srcData.HasDefinedElements())
+	{
+		for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+		{
+			WriteCBufferVersion(resrcOffset, v, srcData);
+		}
+		resources[resrcOffset].initialized = true;
+	}
 
 	// Return handle
 	DataHandle<D3D_CBUFFER> handle;
@@ -2429,13 +2597,13 @@ DXWrapper::DataHandle<D3D_CMD_LIST> DXWrapper::CreateCmdList(wchar_t* label)
 	// Guard against out-of-bounds reads/writes
 	if (numCmdLists < XPlatConstants::maxNumPipelines)
 	{
-		// Create a command list in the next available slot
-		device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(cmdAllocators[numCmdLists]), (void**)&cmdAllocators[numCmdLists]);
-		device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocators[numCmdLists].Get(), nullptr, __uuidof(cmdLists[numCmdLists]), (void**)&cmdLists[numCmdLists]);
-
-		cmdLists[numCmdLists]->Close();
-		cmdLists[numCmdLists]->Reset(cmdAllocators[numCmdLists].Get(), nullptr);
-		cmdLists[numCmdLists]->SetName(label);
+		// Create a command list in the next available slot, with one allocator per frame version (see ResetCmdList)
+		for (FrameVersion& version : frameVersions)
+		{
+			device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&version.cmdAllocators[numCmdLists]));
+		}
+		device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frameVersions[currVersion].cmdAllocators[numCmdLists].Get(), nullptr, IID_PPV_ARGS(&cmdLists[numCmdLists]));
+		cmdLists[numCmdLists]->SetName(label); // Created open
 
 		cmdListsOpen[numCmdLists] = true;
 	}
@@ -2457,7 +2625,7 @@ void DXWrapper::BindComputeResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHan
 
 	// [rootSig] indexes the frame's descriptor domain; the heap must be set before the root signature for directly-indexed heaps
 	const FrameDescriptorDomain& domain = frameDescriptorDomains[rootSig.index];
-	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heap.Get() };
+	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heaps[currVersion].Get() };
 	cmdList->SetDescriptorHeaps(1, _descriptorHeaps);
 	cmdList->SetComputeRootSignature(domain.rootSig.Get());
 	cmdList->SetComputeRoot32BitConstants(0, numRootConstants, rootConstants, 0);
@@ -2469,7 +2637,7 @@ void DXWrapper::BindGFX_Resources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle
 	// Set GFX descriptors (CBV/SRV/UAV) & root signature
 	const ComPtr<ID3D12GraphicsCommandList>& cmdList = cmdLists[pipe_work.index];
 	const FrameDescriptorDomain& domain = frameDescriptorDomains[rootSig.index];
-	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heap.Get() };
+	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heaps[currVersion].Get() };
 	cmdList->SetDescriptorHeaps(1, _descriptorHeaps);
 	cmdList->SetGraphicsRootSignature(domain.rootSig.Get());
 	cmdList->SetGraphicsRoot32BitConstants(0, numRootConstants, rootConstants, 0);
@@ -2490,6 +2658,7 @@ void DXWrapper::BindGFX_Resources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle
 		transition.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
 
 		cmdList->ResourceBarrier(1, &transition);
+		transition.Transition.pResource->Release(); // GetBuffer AddRefs; the swap chain keeps the buffer alive
 
 		dirtyBackBuffer = true;
 	}
@@ -2547,44 +2716,26 @@ void DXWrapper::CloseCmdList(DataHandle<D3D_CMD_LIST> cmds)
 	cmdListsOpen[cmds.index] = false;
 }
 
+// Records into the current frame version's allocator. Resetting it is safe because the GPU finished the last frame that used
+// this version before the version was reused (PresentLastFrame waits for that); the other version's allocator may still be in flight
 void DXWrapper::ResetCmdList(DataHandle<D3D_CMD_LIST> cmds)
 {
-	if (!cmdListsOpen[cmds.index])
+	if (cmdListsOpen[cmds.index])
 	{
-		cmdAllocators[cmds.index]->Reset();
-	}
-	else
-	{
-		cmdLists[cmds.index]->Close(); // We can't reset allocators on open command lists, and we can't/shouldn't close cmdlists that are closed already
-		cmdAllocators[cmds.index]->Reset();
+		cmdLists[cmds.index]->Close(); // We can't reset allocators that open command lists are recording into
 	}
 
-	cmdLists[cmds.index]->Reset(cmdAllocators[cmds.index].Get(), nullptr);
+	ID3D12CommandAllocator* alloc = frameVersions[currVersion].cmdAllocators[cmds.index].Get();
+	HRESULT hr = alloc->Reset();
+	assert(SUCCEEDED(hr));
+	hr = cmdLists[cmds.index]->Reset(alloc, nullptr);
+	assert(SUCCEEDED(hr));
 	cmdListsOpen[cmds.index] = true;
 }
 
-void GPUSync()
+// Record any uploads scheduled since the last submission (resource creation queues them) on the background list
+static void RecordPendingUploads()
 {
-	HRESULT success = gfxQueue->Signal(syncGPU.Get(), 1);
-	assert(SUCCEEDED(success));
-
-	// We love busy spinners ^_^
-	// Double-buffered work submission, eventually...
-	while (syncGPU->GetCompletedValue() != 1)
-	{
-		/* Could do useful work here maybe */
-	}
-
-	success = syncGPU->Signal(0); // Reset fence value after syncs (shitty single-buffer sync for now)
-	assert(SUCCEEDED(success));
-}
-
-static uint32_t numPipesIssued = 0;
-
-void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, uint8_t pipelineID) // Suspect sequential ExecuteCommandLists(...) calls with different cmdlists are automatically synchronized - removing this flag eventually
-{
-	// Process deferred upload events, separately batching uploads & barriers to improve performance
-
 	for (uint32_t i = 0; i < numBufferUploadEvents; i++)
 	{
 		BufferUploadEvent event = bufferUploadEvents[i];
@@ -2600,10 +2751,53 @@ void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, 
 	const uint32_t numUploadBarriers = numBufferUploadEvents + numTextureUploadEvents;
 	if (numUploadBarriers > 0)
 	{
-		bgCmdList->ResourceBarrier(numBufferUploadEvents + numTextureUploadEvents, uploadBarriers);
-		numBufferUploadEvents = 0;
-		numTextureUploadEvents = 0;
+		bgCmdList->ResourceBarrier(numUploadBarriers, uploadBarriers);
 	}
+
+	numBufferUploadEvents = 0;
+	numTextureUploadEvents = 0;
+}
+
+// Close the background list and submit it, followed by [work] if given (in the same ExecuteCommandLists, so the background work runs first).
+// The background list is left closed; callers reopen it on the allocator they want
+static void SubmitBackgroundList(ID3D12CommandList* work)
+{
+	HRESULT hr = bgCmdList->Close();
+	assert(SUCCEEDED(hr));
+
+	ID3D12CommandList* cmds[2] = { bgCmdList.Get(), work };
+	gfxQueue->ExecuteCommandLists((work != nullptr) ? 2 : 1, cmds);
+}
+
+// Hand a frame version back to the CPU once the GPU has finished with it: resolve its readbacks, release its short-term resources,
+// rewind its staging memory and reset its background allocator (reopening the background list on it)
+static void RecycleFrameVersion(FrameVersion& version)
+{
+	assert(frameFence->GetCompletedValue() >= version.fenceValue);
+
+	// Readback copies are complete, so hand their results to client memory before releasing the staging buffers
+	ResolveReadbacks(version);
+
+	for (uint32_t i = 0; i < version.numTmpResources; i++)
+	{
+		version.tmpResrcPool[i].Reset();
+	}
+	version.numTmpResources = 0;
+	version.stagingOffset = 0;
+	version.readbackOffset = 0;
+
+	HRESULT hr = version.bgCmdAlloc->Reset();
+	assert(SUCCEEDED(hr));
+	hr = bgCmdList->Reset(version.bgCmdAlloc.Get(), nullptr);
+	assert(SUCCEEDED(hr));
+}
+
+static uint32_t numPipesIssued = 0;
+
+void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, uint8_t pipelineID) // Suspect sequential ExecuteCommandLists(...) calls with different cmdlists are automatically synchronized - removing this flag eventually
+{
+	// Uploads scheduled by resource creation since the last submission
+	RecordPendingUploads();
 
 	// Clear uninitialized depth-stencils/render-targets before submitting GPU work
 	for (uint32_t i = 0; i < XPlatConstants::maxResourcesPerPipeline; i++)
@@ -2624,14 +2818,9 @@ void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, 
 		}
 	}
 
-	// Submit any pending background commands + transfer the given work-block to the gpu, then close/reset the background command-list
-	HRESULT success = bgCmdList->Close();
-	assert(SUCCEEDED(success));
-
-	ID3D12CommandList* cmds[2] = { bgCmdList.Get(), cmdLists[work.index].Get() };
-	gfxQueue->ExecuteCommandLists(2, cmds);
-
-	success = bgCmdList->Reset(bgCmdAlloc.Get(), nullptr);
+	// Submit any pending background commands + the given work-block, then reopen the background list (still in this frame version)
+	SubmitBackgroundList(cmdLists[work.index].Get());
+	const HRESULT success = bgCmdList->Reset(frameVersions[currVersion].bgCmdAlloc.Get(), nullptr);
 	assert(SUCCEEDED(success));
 
 	numPipesIssued++;
@@ -2639,20 +2828,13 @@ void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, 
 
 void DXWrapper::PresentLastFrame()
 {
-	// Record any scheduled readbacks; this runs after every pipeline issued this frame, so the copies see this frame's results
-	const bool readbacksRecorded = RecordReadbacks();
+	FrameVersion& finishedVersion = frameVersions[currVersion];
 
-	// Submit them on their own if we won't be submitting the background cmd-list for the back-buffer transition below
-	if (readbacksRecorded && !dirtyBackBuffer)
-	{
-		bgCmdList->Close();
+	// Finish the frame's background work: uploads scheduled after the frame's last IssueWork, readback copies (recorded here, after every pipeline
+	// issued this frame, so they see this frame's results), and the back-buffer's return to PRESENT
+	RecordPendingUploads();
+	RecordReadbacks(finishedVersion);
 
-		ID3D12CommandList* bg = bgCmdList.Get();
-		gfxQueue->ExecuteCommandLists(1, &bg);
-		bgCmdList->Reset(bgCmdAlloc.Get(), nullptr);
-	}
-
-	// Sneakily transition the back-buffer back to PRESENT if we drew to it in the current frame
 	if (dirtyBackBuffer)
 	{
 		D3D12_RESOURCE_BARRIER transition;
@@ -2667,46 +2849,25 @@ void DXWrapper::PresentLastFrame()
 		transition.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
 
 		bgCmdList->ResourceBarrier(1, &transition);
-		bgCmdList->Close();
-
-		ID3D12CommandList* bg = bgCmdList.Get();
-		gfxQueue->ExecuteCommandLists(1, &bg);
-		bgCmdList->Reset(bgCmdAlloc.Get(), nullptr);
-
+		transition.Transition.pResource->Release(); // GetBuffer AddRefs
 		dirtyBackBuffer = false;
 	}
 
-	// Pace ourselves so we don't spam cmdlists before they have time to execute
-	// Future versions will use multiple buffering instead & only synchronize in the worst case
-	// (requires annoying resource duplication & management)
-	{
-		GPUSync();
-
-		// Readback copies are complete after the sync, so hand their results to client memory before releasing the staging buffers
-		ResolveReadbacks();
-
-		// Release any temporary resources consumed since the last work issuance + reset temp-resource counters
-		// We already synchronized the background cmd-list, and temporary resources should never be touched by [Pipeline]s/external cmd-lists,
-		// so clearing these without a separate wait should be fine
-		for (uint32_t i = 0; i < numTmpResources; i++)
-		{
-			if (tmpResrcPool[i])
-			{
-				tmpResrcPool[i].Reset();
-			}
-		}
-		numTmpResources = 0;
-
-		// The download heap only holds temporary readback staging buffers, so it can be reused from the start every frame
-		heapOffsets[DOWNLOAD_HEAP] = 0;
-	}
+	SubmitBackgroundList(nullptr); // Always submitted, even if empty; that's legal and keeps the bookkeeping simple
 
 	swapChain->Present(1, 0);
-	currBackBuffer = (currBackBuffer + 1) % XPlatConstants::numBackBuffers;
 
-	bgCmdList->Close();
-	bgCmdAlloc->Reset();
-	bgCmdList->Reset(bgCmdAlloc.Get(), nullptr);
+	// Mark the end of this frame's GPU work, then move on to the next frame version + back-buffer.
+	// The back-buffer index comes from the swap chain rather than the version: they cycle at different rates if numBackBuffers != numFramesInFlight
+	finishedVersion.fenceValue = SignalQueue();
+	currVersion = (currVersion + 1) % XPlatConstants::numFramesInFlight;
+	currBackBuffer = static_cast<uint8_t>(swapChain->GetCurrentBackBufferIndex());
+
+	// Wait until the GPU has finished the last frame that used the version we're about to reuse (with two versions, the frame before
+	// the one we just submitted), then recycle it. This is the only place the CPU waits on the GPU, and it sleeps rather than spins
+	FrameVersion& nextVersion = frameVersions[currVersion];
+	WaitForFenceValue(nextVersion.fenceValue);
+	RecycleFrameVersion(nextVersion);
 
 	numPipesIssued = 0;
 }

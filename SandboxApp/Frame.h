@@ -828,7 +828,7 @@ public:
 	// Record every pass into the frame's command list and submit it (with the background list ahead of it) in one ExecuteCommandLists.
 	// The whole list is re-recorded each frame: the presentation pass targets a different back-buffer every frame anyway,
 	// and recording a handful of passes is far cheaper than juggling baked and re-recorded lists.
-	// Safe to reset here because PresentLastFrame() waits for the GPU at the end of every frame
+	// Safe to reset here because each frame version has its own allocator, and PresentLastFrame() waits for a version to retire before reusing it
 	void Submit()
 	{
 		assert(finalized && baked && "Finalize() and SetPassConstants() must run before Submit()");

@@ -292,19 +292,21 @@ public:
 	// Reset a command-list populated with SubmitComputeExec, BindDescriptorHeaps, etc
 	static void ResetCmdList(DataHandle<D3D_CMD_LIST> cmds);
 
-	// Send a single cmd-list to the gpu
-	// issueSynchronous indicates whether to fire-and-forget the given command-list, or whether to wait afterwards and preserve dependencies in future commands
+	// Send a single cmd-list to the gpu (after any pending background work)
+	// [issueSynchronous] is unused; work on one queue already runs in submission order
 	static void IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, uint8_t pipelineID);
 
-	// Display whatever was most recently rendered to the back-buffer
-	// Should probably be called at a fixed interval, once every 30/16ms
-	// No other synchronization required (afaik) - double-buffering will do that for us
+	// Finish the frame: submit its remaining background work, present, then move to the next frame version.
+	// Frames are versioned (XPlatConstants::numFramesInFlight copies of allocators, staging memory and cbuffer data), so the CPU
+	// can record the next frame while the GPU works on this one. The CPU only waits here, and only if the GPU is still busy with the
+	// last frame that used the version being reused
 	static void PresentLastFrame();
 
 	// Debug readback: schedule a copy of the structured buffer called [name] (as given to NameResource) back into [dst].
 	// The copy is recorded on the background command-list at the end of the current frame (after every pipeline
-	// issued this frame), into a temporary staging buffer placed in the download heap. [dst] is filled during the
-	// next PresentLastFrame(), after its GPU sync, and [*onComplete] (if given) is set then.
+	// issued this frame), into a temporary staging buffer in the frame version's readback heap. [dst] is filled once the GPU
+	// has finished this frame, during the PresentLastFrame() that reuses its version (numFramesInFlight - 1 frames later), and
+	// [*onComplete] (if given) is set then.
 	// Copies min(buffer size, dst size) bytes. Returns false if no structured buffer has that name.
 	// Looked up by name because the Frame/Pipeline layers don't expose the underlying resource yet.
 	static bool ScheduleReadback(LPCWSTR name, CPUMemory::ByteSpan dst, bool* onComplete = nullptr);
