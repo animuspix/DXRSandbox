@@ -410,5 +410,9 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
-Shaders/ComputePresentation.pso
-Shaders/ComputeShader.cso
+
+# Compiled shaders + their PDBs (rebuilt by shaderBuild.ps1)
+Shaders/*.cso
+Shaders/*.vso
+Shaders/*.pso
+Shaders/PDBs/

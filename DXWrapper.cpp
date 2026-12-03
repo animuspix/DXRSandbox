@@ -126,15 +126,9 @@ FrameDescriptorDomain frameDescriptorDomains[XPlatConstants::maxNumFrames];
 // Pipeline-state-objects
 /////////////////////////
 
-// Duplicate GFX PSOs, for multi-buffering support
-// (the alternative is cheating by sending all frames to the same intermediate target, which...ew? I can't tell if that's a good idea or a terrible one)
-// (good - simple, bad - double the bandwidth overhead for presentation shaders)
-struct MultibufferGfx_PSOs // Can generalize to other/more API objects as needed
-{
-	ComPtr<ID3D12PipelineState> psos[XPlatConstants::numBackBuffers] = {};
-};
-
-MultibufferGfx_PSOs gfx_psos[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumGfxShaders] = {};
+// One PSO per graphics shader. Passes that draw straight to the back-buffer used to get one PSO per back-buffer, but PSOs only
+// depend on the render-target *format*, which every back-buffer shares; the back-buffer itself is chosen by the RTV (see BindGFX_Resources)
+ComPtr<ID3D12PipelineState> gfx_psos[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumGfxShaders] = {};
 ComPtr<ID3D12PipelineState> compute_psos[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumComputeShaders] = {};
 uint32_t numGFX_PSOs[XPlatConstants::maxNumPipelines] = {};
 uint32_t numCompute_PSOs[XPlatConstants::maxNumPipelines] = {};
@@ -226,7 +220,22 @@ uint32_t numRTV_Descriptors[XPlatConstants::maxNumPipelines] = {};
 // Required because these are bound on the input-assembler instead of through regular shader root descriptors, so we can't JIT
 // them and forget about the descriptor handles afterwards like we can with those
 DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> renderTargetDescriptors[maxResources];
-DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> depthStencilDescriptors[maxResources];
+// The RTV/DSV each render-target/depth-stencil resource was given, so uninitialized ones can be cleared before first use (see ClearUninitializedTargets)
+struct OutputMergerView
+{
+	D3D12_CPU_DESCRIPTOR_HANDLE handle = {};
+	bool isDepthStencil = false;
+	bool valid = false;
+};
+OutputMergerView outputMergerViews[maxResources] = {};
+
+static void RecordOutputMergerView(uint64_t resrcNdx, D3D12_CPU_DESCRIPTOR_HANDLE handle, bool isDepthStencil)
+{
+	if (!outputMergerViews[resrcNdx].valid) // Any one view will do for clearing
+	{
+		outputMergerViews[resrcNdx] = { handle, isDepthStencil, true };
+	}
+}
 
 // Resource-specific descriptors
 // These are generated directly without using a descriptor heap (idk why?), so we can store them directly here instead of indirecting like we do above
@@ -649,10 +658,7 @@ void DXWrapper::Deinit()
 	{
 		for (uint32_t j = 0; j < numGFX_PSOs[i]; j++)
 		{
-			for (uint32_t k = 0; k < XPlatConstants::numBackBuffers; k++)
-			{
-				gfx_psos[(i * XPlatConstants::maxNumGfxShaders) + j].psos[k].Reset();
-			}
+			gfx_psos[(i * XPlatConstants::maxNumGfxShaders) + j].Reset();
 		}
 
 		for (uint32_t j = 0; j < numCompute_PSOs[i]; j++)
@@ -1218,7 +1224,7 @@ bool CheckDepthStencilFormat(DXGI_FORMAT fmt)
 	return (fmt == DXGI_FORMAT_D16_UNORM || fmt == DXGI_FORMAT_D24_UNORM_S8_UINT || fmt == DXGI_FORMAT_D32_FLOAT || fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
 }
 
-void GenerateRenderTargetView(const ComPtr<ID3D12Resource>& resrc, uint32_t pipelineID, DXGI_FORMAT fmt)
+D3D12_CPU_DESCRIPTOR_HANDLE GenerateRenderTargetView(const ComPtr<ID3D12Resource>& resrc, uint32_t pipelineID, DXGI_FORMAT fmt)
 {
 	D3D12_RENDER_TARGET_VIEW_DESC desc;
 	desc.Format = fmt;
@@ -1227,11 +1233,13 @@ void GenerateRenderTargetView(const ComPtr<ID3D12Resource>& resrc, uint32_t pipe
 	desc.Texture2D.PlaneSlice = 0;
 
 	const uint32_t descPtrNdx = (pipelineID * XPlatConstants::maxNumRenderTargetsPerPipeline());
-	device->CreateRenderTargetView(resrc.Get(), &desc, rtvDescriptorPtrs[descPtrNdx + numRTV_Descriptors[pipelineID]]);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvDescriptorPtrs[descPtrNdx + numRTV_Descriptors[pipelineID]];
+	device->CreateRenderTargetView(resrc.Get(), &desc, rtv);
 	numRTV_Descriptors[pipelineID]++;
 
 	const uint32_t offset = descPtrNdx + numRTV_Descriptors[pipelineID];
 	rtvDescriptorPtrs[offset].ptr = rtvDescriptorPtrs[offset - 1].ptr + device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	return rtv;
 }
 
 // Create views for resources shared into a pipeline under a new view, where those views are bound on the output merger
@@ -1244,7 +1252,7 @@ void DXWrapper::PrepareSharedView(ResourceViews afterVariant, uint64_t resrcNdx,
 	if (afterVariant == ResourceViews::TEXTURE_RENDER_TARGET)
 	{
 		// Prone to creating many more views than we need...probably bad
-		GenerateRenderTargetView(resources[resrcNdx].resrc.Get(), pipelineID, textureFmts[resrcNdx]);
+		RecordOutputMergerView(resrcNdx, GenerateRenderTargetView(resources[resrcNdx].resrc.Get(), pipelineID, textureFmts[resrcNdx]), false);
 	}
 	else if (afterVariant == ResourceViews::TEXTURE_DEPTH_STENCIL)
 	{
@@ -1261,6 +1269,7 @@ void DXWrapper::PrepareSharedView(ResourceViews afterVariant, uint64_t resrcNdx,
 		if (dsvDescriptorPtrs[pipelineID].ptr != NULL)
 		{
 			device->CreateDepthStencilView(resources[resrcNdx].resrc.Get(), &dsvDesc, dsvDescriptorPtrs[pipelineID]);
+			RecordOutputMergerView(resrcNdx, dsvDescriptorPtrs[pipelineID], true);
 		}
 	}
 	// UAV/SRV views come from the frame's bindless heap (ResolveDescriptors), so nothing to do for other variants
@@ -1683,8 +1692,9 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateGraphicsPSO(const char* precom
 	const uint32_t supportedRenderTargets = std::min(rasterBindlist.numRenderTargets, XPlatConstants::maxNumRenderTargetsPerPipeline());
 	const bool directBBufDraw = supportedRenderTargets == 0;
 
-	const uint32_t numPSOsNeeded = directBBufDraw ? XPlatConstants::numBackBuffers : 1;
-	for (uint32_t pso_ndx = 0; pso_ndx < numPSOsNeeded; pso_ndx++)
+	// Back-buffer draws need one RTV per back-buffer; the loop builds those, and the PSO on its first iteration only
+	const uint32_t numRTVSetsNeeded = directBBufDraw ? XPlatConstants::numBackBuffers : 1;
+	for (uint32_t pso_ndx = 0; pso_ndx < numRTVSetsNeeded; pso_ndx++)
 	{
 		// Initial raster setup
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc;
@@ -1814,8 +1824,12 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateGraphicsPSO(const char* precom
 		// Flags
 		psoDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE; // No pipeline state flags atm (maybe debug eventually)
 
-		// Pipeline-state creation
-		device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&gfx_psos[mainPSO_offs].psos[pso_ndx]));
+		// Pipeline-state creation (identical for every back-buffer, so only once)
+		if (pso_ndx == 0)
+		{
+			const HRESULT hr = device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&gfx_psos[mainPSO_offs]));
+			assert(SUCCEEDED(hr));
+		}
 	}
 
 	gfx_topologies[mainPSO_offs] = D3D12_PRIMITIVE_TOPOLOGY::D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST; // Ok-ish starting assumption; possible we'd want to make this dynamic in the future
@@ -2343,7 +2357,7 @@ DXWrapper::DataHandle<D3D_TEXTURE> DXWrapper::GenerateStandardTexture(uint32_t w
 	// Render-targets are bound directly onto the output-merger stage and avoid descriptor tables/the root signature, so immediately create their views/bindpoints here
 	if (textureVariant == TextureViews::RENDER_TARGET)
 	{
-		GenerateRenderTargetView(resources[resrcOffset].resrc, pipelineID, textureFmts[resrcOffset]);
+		RecordOutputMergerView(resrcOffset, GenerateRenderTargetView(resources[resrcOffset].resrc, pipelineID, textureFmts[resrcOffset]), false);
 	}
 
 	// Return handle
@@ -2386,6 +2400,7 @@ DXWrapper::DataHandle<D3D_TEXTURE> DXWrapper::GenerateDepthStencilTexture(uint32
 	dsvDesc.Texture2D.MipSlice = 0; // Not using mip-slices atm
 	dsvDesc.Flags = D3D12_DSV_FLAG_NONE; // No need to mask off depth/stencil yet; avoiding managing that complexity for now
 	device->CreateDepthStencilView(resources[resrcOffset].resrc.Get(), &dsvDesc, dsvDescriptorPtrs[pipelineID]);
+	RecordOutputMergerView(resrcOffset, dsvDescriptorPtrs[pipelineID], true);
 
 	// Return handle
 	DataHandle<D3D_TEXTURE> handle;
@@ -2712,14 +2727,7 @@ void DXWrapper::SubmitComputeExec(DataHandle<D3D_CMD_LIST> pipe_work, uint32_t d
 void DXWrapper::SubmitGraphicsExec(DataHandle<D3D_CMD_LIST> work, uint32_t numNdces, DataHandle<D3D_PSO> pso, uint8_t pipelineID)
 {
 	const ComPtr<ID3D12GraphicsCommandList>& cmdList = cmdLists[work.index];
-	if (writesToBackBuffer[pipelineID])
-	{
-		cmdList->SetPipelineState(gfx_psos[pso.index].psos[currBackBuffer].Get());
-	}
-	else
-	{
-		cmdList->SetPipelineState(gfx_psos[pso.index].psos[0].Get());
-	}
+	cmdList->SetPipelineState(gfx_psos[pso.index].Get());
 	cmdList->RSSetViewports(1, &viewport);
 	cmdList->RSSetScissorRects(1, &scissor);
 	cmdList->IASetPrimitiveTopology(gfx_topologies[pso.index]);
@@ -2780,6 +2788,56 @@ static void RecordPendingUploads()
 	numTextureUploadEvents = 0;
 }
 
+// Clear render-targets/depth-stencils that weren't created with data, once, on the background list.
+// This replaces a loop that indexed resources with [i * pipelineID] and descriptors through a table nothing filled in, so it never cleared anything.
+// Clears need the resource in RENDER_TARGET/DEPTH_WRITE; textures whose home state is something else (e.g. a UAV texture that a later pass renders to)
+// are transitioned there and back. Textures with no RTV/DSV (pure UAV/SRV textures) aren't cleared here; they'd need a UAV clear through a
+// shader-visible descriptor, which no pass needs yet
+static void ClearUninitializedTargets()
+{
+	for (uint32_t i = 0; i < maxResources; i++)
+	{
+		D3DResource& resource = resources[i];
+		const OutputMergerView& view = outputMergerViews[i];
+		if (resource.resrc == nullptr || resource.initialized || !view.valid)
+		{
+			continue;
+		}
+
+		const D3D12_RESOURCE_STATES homeState = decodeVariantToState(resource.curr_variant);
+		const D3D12_RESOURCE_STATES clearState = view.isDepthStencil ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+		D3D12_RESOURCE_BARRIER barrier = {};
+		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		barrier.Transition.pResource = resource.resrc.Get();
+		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		barrier.Transition.StateBefore = homeState;
+		barrier.Transition.StateAfter = clearState;
+		if (homeState != clearState)
+		{
+			bgCmdList->ResourceBarrier(1, &barrier);
+		}
+
+		if (view.isDepthStencil)
+		{
+			bgCmdList->ClearDepthStencilView(view.handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr); // Depth 1 = far plane, so the first draw passes a LESS test
+		}
+		else
+		{
+			const FLOAT clearColour[4] = { 1.0f, 0.5f, 0.25f, 1.0f }; // Debug orange <3
+			bgCmdList->ClearRenderTargetView(view.handle, clearColour, 0, nullptr);
+		}
+
+		if (homeState != clearState)
+		{
+			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			bgCmdList->ResourceBarrier(1, &barrier);
+		}
+
+		resource.initialized = true;
+	}
+}
+
 // Close the background list and submit it, followed by [work] if given (in the same ExecuteCommandLists, so the background work runs first).
 // The background list is left closed; callers reopen it on the allocator they want
 static void SubmitBackgroundList(ID3D12CommandList* work)
@@ -2821,24 +2879,8 @@ void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, 
 	// Uploads scheduled by resource creation since the last submission
 	RecordPendingUploads();
 
-	// Clear uninitialized depth-stencils/render-targets before submitting GPU work
-	for (uint32_t i = 0; i < XPlatConstants::maxResourcesPerPipeline; i++)
-	{
-		uint32_t ndx = i * pipelineID;
-		ResourceViews currVariant = resources[i].curr_variant;
-		if (resources[ndx].resrc != nullptr && !resources[i].initialized)
-		{
-			if (currVariant == ResourceViews::TEXTURE_DEPTH_STENCIL)
-			{
-				bgCmdList->ClearDepthStencilView(dsvDescriptorPtrs[depthStencilDescriptors[ndx].index], D3D12_CLEAR_FLAGS::D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAGS::D3D12_CLEAR_FLAG_STENCIL, 0, 0, 0, nullptr);
-			}
-			else if (currVariant == ResourceViews::TEXTURE_RENDER_TARGET)
-			{
-				FLOAT clearColour[4] = { 1.0f, 0.5f, 0.25f, 1.0f }; // Debug orange <3
-				bgCmdList->ClearRenderTargetView(rtvDescriptorPtrs[depthStencilDescriptors[ndx].index], clearColour, 0, nullptr);
-			}
-		}
-	}
+	// Render-targets and depth-stencils that nothing has written yet get one clear before their first use
+	ClearUninitializedTargets();
 
 	// Submit any pending background commands + the given work-block, then reopen the background list (still in this frame version)
 	SubmitBackgroundList(cmdLists[work.index].Get());
