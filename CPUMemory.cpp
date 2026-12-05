@@ -25,7 +25,7 @@ struct Arena
 
 static Arena persistentArena;
 static Arena scratchArena;
-static uint32_t scratchScopeDepth = 0;
+static uint32_t scratchDepth = 0; // Live scratch objects
 
 static uint64_t AlignUp(uint64_t value, uint64_t alignment)
 {
@@ -62,12 +62,12 @@ void CPUMemory::Init()
 	scratchArena.start = persistentBudget;
 	scratchArena.budget = scratchBudget;
 
-	scratchScopeDepth = 0;
+	scratchDepth = 0;
 }
 
 void CPUMemory::DeInit()
 {
-	assert(scratchScopeDepth == 0 && "CPUMemory::DeInit() with a ScratchScope still open");
+	assert(scratchDepth == 0 && "CPUMemory::DeInit() with scratch objects still alive");
 	assert(scratchArena.top == 0 && "Scratch memory still in use at DeInit");
 
 #ifdef _DEBUG
@@ -91,15 +91,9 @@ char* CPUMemory::GetHandlePtr(AllocHandle handle)
 	return base + handle;
 }
 
-CPUMemory::AllocHandle CPUMemory::AllocateRange(ARENA arenaID, MemSize rangeBytes, uint64_t alignment)
+static CPUMemory::AllocHandle Bump(Arena& arena, uint64_t rangeBytes, uint64_t alignment)
 {
 	assert(base != nullptr && "CPUMemory used before Init()");
-
-	Arena& arena = (arenaID == ARENA::PERSISTENT) ? persistentArena : scratchArena;
-	if (arenaID == ARENA::SCRATCH)
-	{
-		assert(scratchScopeDepth > 0 && "Scratch allocations need an open CPUMemory::ScratchScope");
-	}
 
 	// Offsets are aligned relative to [base], which VirtualAlloc places on a 64KB boundary
 	const uint64_t offset = AlignUp(arena.top, alignment);
@@ -110,18 +104,25 @@ CPUMemory::AllocHandle CPUMemory::AllocateRange(ARENA arenaID, MemSize rangeByte
 	arena.top = newTop;
 	arena.highWater = std::max(arena.highWater, newTop);
 
-	return static_cast<AllocHandle>(arena.start + offset);
+	return static_cast<CPUMemory::AllocHandle>(arena.start + offset);
 }
 
-CPUMemory::ScratchScope::ScratchScope()
+CPUMemory::AllocHandle CPUMemory::AllocateRange(MemSize rangeBytes, uint64_t alignment)
 {
-	marker = static_cast<MemOffset>(scratchArena.top);
-	depth = ++scratchScopeDepth;
+	return Bump(persistentArena, rangeBytes, alignment);
 }
 
-CPUMemory::ScratchScope::~ScratchScope()
+CPUMemory::AllocHandle CPUMemory::ScratchPush(MemSize rangeBytes, uint64_t alignment, MemOffset& markerOut, uint32_t& depthOut)
 {
-	assert(depth == scratchScopeDepth && "ScratchScopes must end in the reverse order they started");
+	// The marker is taken before alignment padding, so popping releases the padding too
+	markerOut = static_cast<MemOffset>(scratchArena.top);
+	depthOut = ++scratchDepth;
+	return Bump(scratchArena, rangeBytes, alignment);
+}
+
+void CPUMemory::ScratchPop(MemOffset marker, uint32_t depth)
+{
+	assert(depth == scratchDepth && "Scratch objects must be destroyed in the reverse order they were made");
 	assert(scratchArena.top >= marker);
 
 #ifdef _DEBUG
@@ -130,7 +131,7 @@ CPUMemory::ScratchScope::~ScratchScope()
 #endif
 
 	scratchArena.top = marker;
-	scratchScopeDepth--;
+	scratchDepth--;
 }
 
 CPUMemory::ArenaStats CPUMemory::PersistentStats()

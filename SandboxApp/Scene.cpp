@@ -64,12 +64,8 @@ Scene::Scene(const char* path)
 	std::fstream scene(path);
 
 	// Load header (into scratch; only the settings copied out of it are kept)
-	CPUMemory::ScratchScope scratch;
-	auto header = CPUMemory::AllocateScratchSingle<DXRSS_Header>();
-	auto headerBytes = CPUMemory::AllocateScratchArray<uint8_t>(sizeof(DXRSS_Header));
-	
-	scene.read(reinterpret_cast<char*>(&headerBytes[0]), sizeof(DXRSS_Header));
-	CPUMemory::CopyData(reinterpret_cast<void*>(&headerBytes[0]), header);
+	CPUMemory::ScratchSingle<DXRSS_Header> header;
+	scene.read(reinterpret_cast<char*>(&*header), sizeof(DXRSS_Header));
 
 	settings.sceneBoundsMin = header->sceneSettings.sceneBoundsMin;
 	settings.sceneBoundsMax = header->sceneSettings.sceneBoundsMax;

@@ -331,11 +331,10 @@ public:
 	void Finalize()
 	{
 		// Scratch memory for pipeline bindings, released when Finalize() returns
-		CPUMemory::ScratchScope scratch;
 		const uint32_t maxNumBindings = XPlatConstants::maxResourcesPerPipeline * XPlatConstants::maxNumPipelines;
-		auto pipelineHandleStream = CPUMemory::AllocateScratchArray<PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>>(maxNumBindings);
-		auto variantStream = CPUMemory::AllocateScratchArray<ResourceViews>(maxNumBindings);
-		auto idStream = CPUMemory::AllocateScratchArray<uint32_t>(maxNumBindings);
+		CPUMemory::ScratchArray<PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>> pipelineHandleStream(maxNumBindings);
+		CPUMemory::ScratchArray<ResourceViews> variantStream(maxNumBindings);
+		CPUMemory::ScratchArray<uint32_t> idStream(maxNumBindings);
 
 		// Generate persistent resources, immediately bind handles to the first stage
 		// Persistent handles are discarded at the end of this scope; not 100% sure whether to keep them around (for run-time changes, like streaming), or
@@ -343,7 +342,7 @@ public:
 		// Most likely leaving for now, I can modify to support streaming/whatever when needed
 
 		const uint32_t numPersistentRequests = utilities.persistentBindingRequests.CountRequests();
-		CPUMemory::ArrayAllocHandle<BindingHandle> persistentBindingHandles = CPUMemory::AllocateScratchArray<BindingHandle>(numPersistentRequests);
+		CPUMemory::ScratchArray<BindingHandle> persistentBindingHandles(numPersistentRequests);
 
 		PersistentBindingIterator(persistentBindingHandles,
 			pipelineHandleStream,
@@ -353,7 +352,7 @@ public:
 
 		// Iterate per-stage bindings, apply persistent bindings to every stage, insert transitions
 		// Static array instead of dynamic for simpler code, the excess memory shouldn't be too painful hopefullyy
-		auto perStageBindingHandles = CPUMemory::AllocateScratchArrayStatic<BindingHandle, XPlatConstants::maxResourcesPerPipeline* XPlatConstants::maxNumPipelines>();
+		CPUMemory::ScratchArray<BindingHandle> perStageBindingHandles(maxNumBindings);
 		uint32_t perStageBindingOffset = 0;
 		uint32_t stageHandleCounts[numStages] = {};
 

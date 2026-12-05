@@ -15,9 +15,9 @@
 //
 // - The persistent arena holds anything that lives for the rest of the app (scene data, pipeline bundles, render state).
 //   Allocations only ever bump a pointer forward, and are never freed individually; everything goes at DeInit().
-// - The scratch stack holds short-lived working memory (file contents, loader temporaries, setup streams). Scratch allocations
-//   are only legal inside a ScratchScope, and every scratch allocation made inside a scope is released when the scope ends.
-//   Scopes nest like a stack.
+// - The scratch stack holds short-lived working memory (file contents, loader temporaries, setup streams). Scratch memory is
+//   owned by ScratchArray/ScratchSingle objects: each one allocates when it's constructed and rewinds the stack to where it was
+//   when it's destroyed. As locals (or members), they're destroyed in reverse order, which is exactly the order a stack needs.
 //
 // Memory never moves, so handles are plain byte offsets from the reservation's base and pointers taken from them stay valid
 // for the allocation's lifetime. (The old allocator compacted memory on every free, which needed two handle tables, half its
@@ -136,105 +136,6 @@ class CPUMemory
 				return CPUMemory::GetHandlePtr<innerType>(handle)[elt];
 			}
 
-			// For data atlassing, nested buffers, etc
-			struct ArraySubsetHandle
-			{
-				public:
-					using ownerElementType = type;
-
-				private:
-					MemSize lengthInElements = 0;
-					MemOffset offsetInElements = 0;
-					AllocHandle owningHandle = emptyAllocHandle;
-
-				public:
-					ownerElementType& operator[](size_t elt) const
-					{
-						assert(elt < static_cast<size_t>(lengthInElements));
-						assert(owningHandle != emptyAllocHandle);
-
-						return CPUMemory::GetHandlePtr<ownerElementType>(owningHandle)[offsetInElements + elt];
-					}
-
-					void ZeroData()
-					{
-						memset(CPUMemory::GetHandlePtr<ownerElementType>(owningHandle) + offsetInElements, 0x0, lengthInElements * sizeof(ownerElementType));
-					}
-
-					void FlushData()
-					{
-						memset(CPUMemory::GetHandlePtr<ownerElementType>(owningHandle) + offsetInElements, 0xff, lengthInElements * sizeof(ownerElementType));
-					}
-
-					void CopyDataFrom(void* src)
-					{
-						assert(owningHandle != emptyAllocHandle);
-						assert(src != nullptr);
-						memcpy(CPUMemory::GetHandlePtr<ownerElementType>(owningHandle) + offsetInElements, src, lengthInElements * sizeof(ownerElementType));
-					}
-
-					void CopyDataTo(void* dst)
-					{
-						assert(owningHandle != emptyAllocHandle);
-						assert(dst != nullptr);
-						memcpy(dst, CPUMemory::GetHandlePtr<ownerElementType>(owningHandle) + offsetInElements, lengthInElements * sizeof(ownerElementType));
-					}
-
-					int CompareData(void* other)
-					{
-						assert(owningHandle != emptyAllocHandle);
-						assert(other != nullptr);
-						return memcmp(CPUMemory::GetHandlePtr<ownerElementType>(owningHandle) + offsetInElements, other, lengthInElements * sizeof(ownerElementType));
-					}
-
-					ByteSpan GetByteSpan()
-					{
-						return ByteSpan(owningHandle, offsetInElements * sizeof(ownerElementType), lengthInElements * sizeof(ownerElementType)); // ByteSpan offsets are in bytes
-					}
-
-					template<typename otherType>
-					void CopyDataFrom(ArrayAllocHandle<otherType> src)
-					{
-						assert(owningHandle != emptyAllocHandle);
-						assert(src.handle != emptyAllocHandle);
-						assert(src.arrayLen <= lengthInElements);
-
-						CopyDataFrom(GetHandlePtr(src.handle));
-					}
-
-					template<typename otherType>
-					void CopyDataTo(ArrayAllocHandle<otherType> dst)
-					{
-						assert(owningHandle != emptyAllocHandle);
-						assert(dst.handle != emptyAllocHandle);
-						assert(dst.arrayLen <= lengthInElements);
-
-						CopyDataTo(GetHandlePtr(dst.handle));
-					}
-
-				friend ArrayAllocHandle<ownerElementType>;
-			};
-
-			void SubsetHandle(ArraySubsetHandle& subset, MemSize elementOffset, MemSize elementCount) const
-			{
-				assert((elementOffset + elementCount) <= arrayLen);
-
-				subset.offsetInElements = elementOffset;
-				subset.lengthInElements = elementCount;
-				subset.owningHandle = handle;
-			}
-
-			ArraySubsetHandle operator+(MemOffset offset) const
-			{
-				assert(offset < arrayLen);
-				assert(handle != emptyAllocHandle);
-
-				ArraySubsetHandle subrange = {};
-				SubsetHandle(subrange, offset, arrayLen - offset);
-
-				return subrange;
-			}
-
 			ByteSpan GetByteSpan()
 			{
 				return ByteSpan(handle, 0, arrayLen * sizeof(innerType));
@@ -246,16 +147,14 @@ class CPUMemory
 		static void FlushData(AllocHandle handle, uint64_t size);
 	public:
 
+		// Data helpers
+		// (ScratchArray/ScratchSingle are handles too, so they can be passed to any of these)
+		//////////////////////////////////////////////////////////////////////////////////////
+
 		template<typename type>
 		static void ZeroData(ArrayAllocHandle<type> arrayHandle)
 		{
 			ZeroData(arrayHandle.handle, arrayHandle.arrayLen * sizeof(type));
-		}
-
-		template<typename type>
-		static void ZeroData(SingleAllocHandle<type> singleHandle)
-		{
-			ZeroData(singleHandle.handle, sizeof(type));
 		}
 
 		// Inverse of [ZeroData]; set every byte in the given block
@@ -266,144 +165,31 @@ class CPUMemory
 		}
 
 		template<typename type>
-		static void FlushData(SingleAllocHandle<type> singleHandle)
-		{
-			FlushData(singleHandle.handle, sizeof(type));
-		}
-
-		template<typename type>
 		static void CopyData(ArrayAllocHandle<type> src, ArrayAllocHandle<type> dst)
 		{
-			const type* ptrSrc = CPUMemory::GetHandlePtr<type>(src.handle);
-			type* ptrDst = CPUMemory::GetHandlePtr<type>(dst.handle);
-
 			assert(src.arrayLen <= dst.arrayLen);
-
-			memcpy(ptrDst, ptrSrc, src.arrayLen * sizeof(type));
+			memcpy(CPUMemory::GetHandlePtr<type>(dst.handle), CPUMemory::GetHandlePtr<type>(src.handle), src.arrayLen * sizeof(type));
 		}
 
+		// Fills all of [dst] from [src]
 		template<typename type>
-		static void CopyData(ArrayAllocHandle<type> src, void* dst)
-		{
-			assert(dst != nullptr);
-
-			const type* ptrSrc = CPUMemory::GetHandlePtr<type>(src.handle);
-			memcpy(dst, ptrSrc, src.arrayLen * sizeof(type));
-		}
-
-		template<typename type>
-		static void CopyData(void* src, ArrayAllocHandle<type> dst)
+		static void CopyData(const void* src, ArrayAllocHandle<type> dst)
 		{
 			assert(src != nullptr);
-			assert(dst.handle != emptyAllocHandle);
-			
-			type* ptrDst = CPUMemory::GetHandlePtr<type>(dst.handle);
-			memcpy(ptrDst, src, dst.arrayLen * sizeof(type));
-		}
-
-		template<typename type>
-		static void CopyData(SingleAllocHandle<type> src, SingleAllocHandle<type> dst)
-		{
-			assert(src.handle != emptyAllocHandle);
-			assert(dst.handle != emptyAllocHandle);
-
-			const type* ptrSrc = CPUMemory::GetHandlePtr<type>(src.handle);
-			type* ptrDst = CPUMemory::GetHandlePtr<type>(dst.handle);
-
-			memcpy(ptrDst, ptrSrc, sizeof(type));
-		}
-
-		template<typename type>
-		static void CopyData(SingleAllocHandle<type> src, void* dst)
-		{
-			assert(dst != nullptr);
-			assert(src.handle != emptyAllocHandle);
-
-			const type* ptrSrc = CPUMemory::GetHandlePtr<type>(src.handle);
-			memcpy(dst, ptrSrc, sizeof(type));
-		}
-
-		template<typename type>
-		static void CopyData(void* src, SingleAllocHandle<type> dst)
-		{
-			assert(src != nullptr);
-			assert(dst.handle != emptyAllocHandle);
-
-			type* ptrDst = CPUMemory::GetHandlePtr<type>(dst.handle);
-			memcpy(ptrDst, src, sizeof(type));
+			memcpy(CPUMemory::GetHandlePtr<type>(dst.handle), src, dst.arrayLen * sizeof(type));
 		}
 
 		static void CopyData(ByteSpan src, void* dst)
 		{
 			assert(dst != nullptr);
-			assert(src.owningHandle != emptyAllocHandle);
-
 			memcpy(dst, GetHandlePtr(src.owningHandle) + src.offset, src.length);
-		}
-
-		template<typename type>
-		static void CopyData(ArrayAllocHandle<type> src, ArrayAllocHandle<type>::ArraySubsetHandle dst)
-		{
-			dst.CopyDataFrom(src);
-		}
-
-		template<typename type>
-		static void CopyData(ArrayAllocHandle<type>::ArraySubsetHandle src, ArrayAllocHandle<type> dst)
-		{
-			src.CopyDataTo(dst);
-		}
-
-		template<typename type>
-		static void CopyData(ByteSpan src, ArrayAllocHandle<type> dst)
-		{
-			assert(src.owningHandle != emptyAllocHandle);
-			assert(dst.handle != emptyAllocHandle);
-			assert(src.length <= dst.arrayLen * sizeof(type));
-
-			memcpy(GetHandlePtr(dst.handle), GetHandlePtr(src.owningHandle) + src.offset, src.length);
-		}
-
-		template<typename type>
-		static void CopyData(ArrayAllocHandle<type> src, ByteSpan dst)
-		{
-			assert(src.handle != emptyAllocHandle);
-			assert(dst.owningHandle != emptyAllocHandle);
-			assert(src.arrayLen * sizeof(type) <= dst.length);
-
-			memcpy(GetHandlePtr(dst.owningHandle) + dst.offset, GetHandlePtr(src.handle), src.arrayLen * sizeof(type)); // Used to forward to CopyData(dst, src), copying the wrong way
 		}
 
 		template<typename type>
 		static int CompareData(ArrayAllocHandle<type> a, ArrayAllocHandle<type> b)
 		{
-			const type* ptrA = CPUMemory::GetHandlePtr<type>(a.handle);
-			const type* ptrB = CPUMemory::GetHandlePtr<type>(b.handle);
-
 			assert(a.arrayLen == b.arrayLen);
-			return memcmp(ptrA, ptrB, a.arrayLen * sizeof(type));
-		}
-
-		template<typename type>
-		static int CompareData(SingleAllocHandle<type> a, SingleAllocHandle<type> b)
-		{
-			const type* ptrA = CPUMemory::GetHandlePtr<type>(a.handle);
-			const type* ptrB = CPUMemory::GetHandlePtr<type>(b.handle);
-			return memcmp(ptrA, ptrB, sizeof(type));
-		}
-
-		template<typename type>
-		static int CompareData(ArrayAllocHandle<type> a, void* b)
-		{
-			assert(b != nullptr);
-
-			type* ptrA = CPUMemory::GetHandlePtr<type>(a.handle);
-			return memcmp(ptrA, b, a.arrayLen * sizeof(type));
-		}
-
-		template<typename type>
-		static int CompareData(void* a, ArrayAllocHandle<type> b)
-		{
-			return CompareData(b, a);
+			return memcmp(CPUMemory::GetHandlePtr<type>(a.handle), CPUMemory::GetHandlePtr<type>(b.handle), a.arrayLen * sizeof(type));
 		}
 
 		// Persistent allocations (live until DeInit)
@@ -412,55 +198,63 @@ class CPUMemory
 		template<typename type>
 		static SingleAllocHandle<type> AllocateSingle()
 		{
-			return SingleAllocHandle<type>(AllocateRange(ARENA::PERSISTENT, sizeof(type), AlignmentFor<type>()));
-		}
-
-		template<typename arrayType, MemSize num>
-		static ArrayAllocHandle<arrayType> AllocateArrayStatic()
-		{
-			static_assert((sizeof(arrayType) * num) < persistentBudget, "Static array is larger than the persistent arena");
-			return ArrayAllocHandle<arrayType>(num, AllocateRange(ARENA::PERSISTENT, ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
+			return SingleAllocHandle<type>(AllocateRange(sizeof(type), AlignmentFor<type>()));
 		}
 
 		template<typename arrayType>
 		static ArrayAllocHandle<arrayType> AllocateArray(MemSize num)
 		{
-			return ArrayAllocHandle<arrayType>(num, AllocateRange(ARENA::PERSISTENT, ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
+			return ArrayAllocHandle<arrayType>(num, AllocateRange(ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
 		}
 
-		// Scratch allocations (released when the innermost ScratchScope ends; only legal inside one)
-		/////////////////////////////////////////////////////////////////////////////////////////////
+		// Scratch allocations
+		//////////////////////
 
+		// An array on the scratch stack. Allocated when constructed; when destroyed, the stack rewinds to where it was before this
+		// array was allocated. Scratch objects must be destroyed in the reverse order they were made, which locals and members do
+		// automatically (it's asserted, for anything stranger). They can't be copied or moved, but they're handles, so they pass to
+		// anything taking an ArrayAllocHandle; a handle copied that way must not outlive the ScratchArray it came from.
+		// In debug builds, rewound memory is filled with 0xCD so use-after-release reads stand out
 		template<typename type>
-		static SingleAllocHandle<type> AllocateScratchSingle()
-		{
-			return SingleAllocHandle<type>(AllocateRange(ARENA::SCRATCH, sizeof(type), AlignmentFor<type>()));
-		}
-
-		template<typename arrayType, MemSize num>
-		static ArrayAllocHandle<arrayType> AllocateScratchArrayStatic()
-		{
-			static_assert((sizeof(arrayType) * num) < scratchBudget, "Static array is larger than the scratch stack");
-			return ArrayAllocHandle<arrayType>(num, AllocateRange(ARENA::SCRATCH, ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
-		}
-
-		template<typename arrayType>
-		static ArrayAllocHandle<arrayType> AllocateScratchArray(MemSize num)
-		{
-			return ArrayAllocHandle<arrayType>(num, AllocateRange(ARENA::SCRATCH, ArrayBytes<arrayType>(num), AlignmentFor<arrayType>()));
-		}
-
-		// Marks the scratch stack on construction and rewinds it on destruction, releasing every scratch allocation made inside.
-		// Scopes must end in the reverse order they started (automatic for locals and members); handles to scratch memory must not outlive their scope.
-		// In debug builds, rewound memory is filled with 0xCD so use-after-scope reads stand out
-		class ScratchScope
+		class ScratchArray : public ArrayAllocHandle<type>
 		{
 			public:
-				ScratchScope();
-				~ScratchScope();
+				explicit ScratchArray(MemSize num)
+				{
+					this->arrayLen = num;
+					this->handle = ScratchPush(ArrayBytes<type>(num), AlignmentFor<type>(), marker, depth);
+				}
 
-				ScratchScope(const ScratchScope&) = delete;
-				ScratchScope& operator=(const ScratchScope&) = delete;
+				~ScratchArray()
+				{
+					ScratchPop(marker, depth);
+				}
+
+				ScratchArray(const ScratchArray&) = delete;
+				ScratchArray& operator=(const ScratchArray&) = delete;
+
+			private:
+				MemOffset marker;
+				uint32_t depth;
+		};
+
+		// One [type] on the scratch stack; same lifetime rules as ScratchArray
+		template<typename type>
+		class ScratchSingle : public SingleAllocHandle<type>
+		{
+			public:
+				ScratchSingle()
+				{
+					this->handle = ScratchPush(sizeof(type), AlignmentFor<type>(), marker, depth);
+				}
+
+				~ScratchSingle()
+				{
+					ScratchPop(marker, depth);
+				}
+
+				ScratchSingle(const ScratchSingle&) = delete;
+				ScratchSingle& operator=(const ScratchSingle&) = delete;
 
 			private:
 				MemOffset marker;
@@ -468,7 +262,7 @@ class CPUMemory
 		};
 
 		static void Init();
-		static void DeInit(); // Asserts if a ScratchScope is still open
+		static void DeInit(); // Asserts if any scratch memory is still alive
 
 		// Diagnostics: bytes in use + the most ever used, per arena
 		struct ArenaStats
@@ -481,12 +275,6 @@ class CPUMemory
 		static ArenaStats ScratchStats();
 
 	private:
-		enum class ARENA
-		{
-			PERSISTENT,
-			SCRATCH
-		};
-
 		template<typename type>
 		static constexpr uint64_t AlignmentFor()
 		{
@@ -501,5 +289,9 @@ class CPUMemory
 			return static_cast<MemSize>(bytes);
 		}
 
-		static AllocHandle AllocateRange(ARENA arena, MemSize rangeBytes, uint64_t alignment);
+		static AllocHandle AllocateRange(MemSize rangeBytes, uint64_t alignment); // Persistent arena
+
+		// Scratch stack: Push returns the new allocation plus the marker/depth Pop needs to release it
+		static AllocHandle ScratchPush(MemSize rangeBytes, uint64_t alignment, MemOffset& markerOut, uint32_t& depthOut);
+		static void ScratchPop(MemOffset marker, uint32_t depth);
 };

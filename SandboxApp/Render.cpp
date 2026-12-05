@@ -133,7 +133,6 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 {
 	// CPU-side source data for GPU resources (triangle buffer, AS seed, PRNG streams) only needs to live until it's uploaded, which
 	// happens when the frame is finalized below; it's scratch, released when Init returns
-	CPUMemory::ScratchScope scratch;
 
 	// Store the active render mode
 	currMode = mode;
@@ -204,7 +203,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 
 	CPUMemory::MemSize sourceNdxFootprint = 0;
 	uint32_t* sourceNdces = static_cast<uint32_t*>(sceneGeo.ibufferDesc.srcData.Bytes(sourceNdxFootprint));
-	auto tribufferMemory = CPUMemory::AllocateScratchArray<IndexedTriangle>(numTris);
+	CPUMemory::ScratchArray<IndexedTriangle> tribufferMemory(numTris);
 	for (uint32_t i = 0; i < numTris; i++)
 	{
 		const uint32_t indexProvoking = i * 3;
@@ -219,7 +218,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 
 	// AS write-out (seeing if I can get away with just Morton-order tri-indices)
 	GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc as_Desc;
-	CPUMemory::ArrayAllocHandle<uint> bvhAS = CPUMemory::AllocateScratchArray<uint>(numTris);
+	CPUMemory::ScratchArray<uint> bvhAS(numTris);
 
 	// Simple zero-init; cells are populated on the GPU
 	CPUMemory::ZeroData(bvhAS);
@@ -326,7 +325,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 	uavTexDesc.resrcName = L"computeTarget";
 
 	// GPU PRNG state (one stream per-pixel/ray-path)
-	CPUMemory::ArrayAllocHandle<GPU_PRNG_Channel> prngState = CPUMemory::AllocateScratchArray<GPU_PRNG_Channel>(screenWidth * screenHeight);
+	CPUMemory::ScratchArray<GPU_PRNG_Channel> prngState(screenWidth * screenHeight);
 	SeedPerPixelPRNG(prngState, screenWidth * screenHeight);
 
 	GPUResource<ResourceViews::STRUCTBUFFER_RW>::resrc_desc prng_Desc;

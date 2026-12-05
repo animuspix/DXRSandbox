@@ -1124,11 +1124,9 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 DXWrapper::DataHandle<D3D_RASTER_INPUT_LAYOUT> DXWrapper::ResolveInputLayout(StandardResrcFmts* elementFormats, VertexEltSemantics* semantics, uint32_t numEltsPerVert)
 {
 	// Allocate scratch memory (released when this function returns; matched layouts are copied into persistent memory by InputLayoutDesc::Init)
-	CPUMemory::ScratchScope scratch;
 	const size_t eltsFootprint = sizeof(D3D12_INPUT_ELEMENT_DESC) * numEltsPerVert;
-	CPUMemory::ArrayAllocHandle<D3D12_INPUT_ELEMENT_DESC> elts = CPUMemory::AllocateScratchArray<D3D12_INPUT_ELEMENT_DESC>(numEltsPerVert);
-
-	CPUMemory::ArrayAllocHandle<uint32_t> semanticIndicesPerElt = CPUMemory::AllocateScratchArray<uint32_t>(numEltsPerVert);
+	CPUMemory::ScratchArray<D3D12_INPUT_ELEMENT_DESC> elts(numEltsPerVert);
+	CPUMemory::ScratchArray<uint32_t> semanticIndicesPerElt(numEltsPerVert);
 
 	// Resolve semantic indices
 	uint32_t semanticCounts[(uint32_t)VertexEltSemantics::NUM_SUPPORTED_SEMANTICS] = {};
@@ -1508,40 +1506,45 @@ void DXWrapper::UpdateCBufferData(DataHandle<D3D_CBUFFER> handle, CPUMemory::Byt
 // Shader file processing helpers
 struct LoadedShaderBytecode
 {
-	LoadedShaderBytecode(const char* fname)
+	// The file's size has to be known before [data] can be allocated, so it's resolved in the initializer list
+	// (members initialize in declaration order: path, then length, then data)
+	LoadedShaderBytecode(const char* fname) : path(ResolvePath(fname)), length(QuerySize(path)), data(length)
 	{
-		// Resolve filepath
-		// Limited path validation, assumes simple & sane filenames are passed through and files are where they're expected to be
-		std::string str = "../shaders/";
-		str += fname;
-		auto path = std::filesystem::absolute(str);
-
-		// file_size() throws on a missing file, which surfaces as an unhelpful crash inside <filesystem>; report the path instead
-		std::error_code err;
-		const uintmax_t fileSize = std::filesystem::file_size(path, err);
-		if (err || fileSize == 0)
-		{
-			std::string msg = "Missing or empty shader bytecode: " + path.string() + "\n(run shaderBuild.ps1 from the repo root)\n";
-			OutputDebugStringA(msg.c_str());
-			printf("%s", msg.c_str());
-			assert(false && "Missing or empty shader bytecode, see the debug output for the path");
-		}
-		uint32_t pathSize = static_cast<uint32_t>(fileSize); // Shaders are probably smaller than 4GB
-
-		// Load shader
-		data = CPUMemory::AllocateScratchArray<char>(pathSize); // Released by [scratch] when this object is destroyed
 		std::ifstream fstrm(path, std::ios::in | std::ios::binary);
-		fstrm.read(&data[0], pathSize);
+		fstrm.read(&data[0], length);
 		fstrm.close();
-
-		length = pathSize;
 	}
 
-	// Declared first, so it opens before [data] is allocated and closes when the object is destroyed.
-	// Several LoadedShaderBytecode objects can be alive at once (e.g. VS + PS); as locals, they're destroyed in reverse order, which is what the scratch stack needs
-	CPUMemory::ScratchScope scratch;
-	CPUMemory::ArrayAllocHandle<char> data;
+	std::filesystem::path path;
 	uint32_t length = 0;
+
+	// Released when this object is destroyed. Several LoadedShaderBytecode objects can be alive at once (e.g. VS + PS); as locals,
+	// they're destroyed in reverse order, which is what the scratch stack needs
+	CPUMemory::ScratchArray<char> data;
+
+	private:
+		static std::filesystem::path ResolvePath(const char* fname)
+		{
+			// Limited path validation, assumes simple & sane filenames are passed through and files are where they're expected to be
+			std::string str = "../shaders/";
+			str += fname;
+			return std::filesystem::absolute(str);
+		}
+
+		static uint32_t QuerySize(const std::filesystem::path& path)
+		{
+			// file_size() throws on a missing file, which surfaces as an unhelpful crash inside <filesystem>; report the path instead
+			std::error_code err;
+			const uintmax_t fileSize = std::filesystem::file_size(path, err);
+			if (err || fileSize == 0)
+			{
+				std::string msg = "Missing or empty shader bytecode: " + path.string() + "\n(run shaderBuild.ps1 from the repo root)\n";
+				OutputDebugStringA(msg.c_str());
+				printf("%s", msg.c_str());
+				assert(false && "Missing or empty shader bytecode, see the debug output for the path");
+			}
+			return static_cast<uint32_t>(fileSize); // Shaders are probably smaller than 4GB
+		}
 };
 
 DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateComputePSO(const char* precompiledSrcName, DXWrapper::DataHandle<D3D_ROOTSIG> descriptors, uint32_t pipelineID)
@@ -1867,8 +1870,8 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateRayPSO(const char* precompiled
 	};
 
 
-	CPUMemory::ScratchScope scratch; // Subobject/export descriptions only need to live until the state object is created
-	CPUMemory::ArrayAllocHandle<D3D12_STATE_SUBOBJECT> subobjects = CPUMemory::AllocateScratchArray<D3D12_STATE_SUBOBJECT>(RTPSO_SUBOBJECTS::NUM_SUBOBJECTS);
+	// Subobject/export descriptions only need to live until the state object is created
+	CPUMemory::ScratchArray<D3D12_STATE_SUBOBJECT> subobjects(RTPSO_SUBOBJECTS::NUM_SUBOBJECTS);
 
 	// State-bundle setup
 	D3D12_STATE_OBJECT_DESC rtDispatchState;
@@ -1878,7 +1881,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateRayPSO(const char* precompiled
 
 	// Loading in ray-tracing library
 	// (this architecture is so different to raster or compute aaaa)
-	LoadedShaderBytecode lib = LoadedShaderBytecode(precompiledEffectName);
+	LoadedShaderBytecode lib(precompiledEffectName);
 	subobjects[CODE_LIBRARY].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
 	auto dxilDesc = (D3D12_DXIL_LIBRARY_DESC*)subobjects[CODE_LIBRARY].pDesc;
 	dxilDesc->DXILLibrary.BytecodeLength = lib.length;
@@ -1887,7 +1890,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateRayPSO(const char* precompiled
 	// Preparing linker markup
 	dxilDesc->NumExports = 3; // Raygen, closest-hit, miss
 
-	CPUMemory::ArrayAllocHandle<D3D12_EXPORT_DESC> exports = CPUMemory::AllocateScratchArray<D3D12_EXPORT_DESC>(dxilDesc->NumExports);
+	CPUMemory::ScratchArray<D3D12_EXPORT_DESC> exports(dxilDesc->NumExports);
 
 	exports[0].ExportToRename = NULL;
 	exports[0].Name = raygenStageName;
