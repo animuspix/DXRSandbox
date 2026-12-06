@@ -2673,7 +2673,7 @@ DXWrapper::DataHandle<D3D_CMD_LIST> DXWrapper::CreateCmdList(wchar_t* label, uin
 	return h;
 }
 
-void DXWrapper::BindComputeResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle<D3D_ROOTSIG> rootSig, uint8_t pipelineID, uint32_t* rootConstants, uint32_t numRootConstants)
+void DXWrapper::BindComputeResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle<D3D_ROOTSIG> rootSig, uint32_t* rootConstants, uint32_t numRootConstants)
 {
 	const ComPtr<ID3D12GraphicsCommandList>& cmdList = cmdLists[pipe_work.index];
 
@@ -2746,7 +2746,7 @@ void DXWrapper::SubmitComputeExec(DataHandle<D3D_CMD_LIST> pipe_work, uint32_t d
 	cmdList->Dispatch(dispX, dispY, dispZ);
 }
 
-void DXWrapper::SubmitGraphicsExec(DataHandle<D3D_CMD_LIST> work, uint32_t numNdces, DataHandle<D3D_PSO> pso, uint8_t pipelineID)
+void DXWrapper::SubmitGraphicsExec(DataHandle<D3D_CMD_LIST> work, uint32_t numNdces, DataHandle<D3D_PSO> pso)
 {
 	const ComPtr<ID3D12GraphicsCommandList>& cmdList = cmdLists[work.index];
 	cmdList->SetPipelineState(gfx_psos[pso.index].Get());
@@ -2942,9 +2942,7 @@ static void RecycleFrameVersion(FrameVersion& version)
 	assert(SUCCEEDED(hr));
 }
 
-static uint32_t numPipesIssued = 0;
-
-void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, uint8_t pipelineID) // Suspect sequential ExecuteCommandLists(...) calls with different cmdlists are automatically synchronized - removing this flag eventually
+void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work)
 {
 	// Uploads scheduled by resource creation since the last submission
 	RecordPendingUploads();
@@ -2961,8 +2959,6 @@ void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, 
 	SubmitBackgroundList(cmdLists[work.index].Get());
 	const HRESULT success = bgCmdList->Reset(frameVersions[currVersion].bgCmdAlloc.Get(), nullptr);
 	assert(SUCCEEDED(success));
-
-	numPipesIssued++;
 }
 
 void DXWrapper::PresentLastFrame()
@@ -2989,6 +2985,4 @@ void DXWrapper::PresentLastFrame()
 	FrameVersion& nextVersion = frameVersions[currVersion];
 	WaitForFenceValue(nextVersion.fenceValue);
 	RecycleFrameVersion(nextVersion);
-
-	numPipesIssued = 0;
 }

@@ -279,13 +279,13 @@ public:
 	static DataHandle<D3D_CMD_LIST> CreateCmdList(wchar_t* label, uint32_t frameVersion);
 
 	// Set root signature & descriptors for the given pipeline
-	static void BindComputeResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle<D3D_ROOTSIG> rootSig, uint8_t pipelineID, uint32_t* rootConstants, uint32_t numRootConstants);
+	static void BindComputeResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle<D3D_ROOTSIG> rootSig, uint32_t* rootConstants, uint32_t numRootConstants);
 	static void BindGFX_Resources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle<D3D_ROOTSIG> rootSig, uint8_t pipelineID, uint32_t* rootConstants, uint32_t numRootConstants);
 	//static void BindRaytracingResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle<D3D_ROOTSIG> rootSig);
 
 	// Emit API code for dispatching the specified shaders to the specified command-list
 	static void SubmitComputeExec(DataHandle<D3D_CMD_LIST> work, uint32_t dispX, uint32_t dispY, uint32_t dispZ, DataHandle<D3D_PSO> pso);
-	static void SubmitGraphicsExec(DataHandle<D3D_CMD_LIST> work, uint32_t numNdces, DataHandle<D3D_PSO> pso, uint8_t pipelineID);
+	static void SubmitGraphicsExec(DataHandle<D3D_CMD_LIST> work, uint32_t numNdces, DataHandle<D3D_PSO> pso);
 	//static void AppendRaytracingExecToPipeline(DataHandle<D3D_CMD_LIST> work, uint32_t dispX, uint32_t dispY, uint32_t dispZ, DataHandle<D3D_PSO> pso);
 
 	// Close a command-list populated with SubmitComputeExec, BindDescriptorHeaps, etc
@@ -304,8 +304,8 @@ public:
 	static void WaitForIdle();
 
 	// Send a single baked cmd-list to the gpu (after any pending background work); it must have been baked for the current frame version
-	// [issueSynchronous] is unused; work on one queue already runs in submission order
-	static void IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, uint8_t pipelineID);
+	// Work on one queue runs in submission order, so nothing else needs synchronizing here
+	static void IssueWork(DataHandle<D3D_CMD_LIST> work);
 
 	// Finish the frame: submit its remaining background work, present, then move to the next frame version.
 	// Frames are versioned (XPlatConstants::numFramesInFlight copies of allocators, staging memory and cbuffer data), so the CPU

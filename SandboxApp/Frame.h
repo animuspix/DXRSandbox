@@ -838,8 +838,7 @@ public:
 	{
 		assert(finalized && baked && "Finalize() and SetPassConstants() must run before Submit()");
 
-		// [pipelineID] is unused by IssueWork now
-		DXWrapper::IssueWork(frameCmdLists[DXWrapper::CurrentFrameVersion()], false, static_cast<uint8_t>(pipes[0].GetID()));
+		DXWrapper::IssueWork(frameCmdLists[DXWrapper::CurrentFrameVersion()]);
 	}
 
 private:

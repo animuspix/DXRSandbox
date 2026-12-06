@@ -742,7 +742,7 @@ void Pipeline::PipelineEvent::IssueToCmdList(DXWrapper::DataHandle<D3D_CMD_LIST>
 		// Root-sig binding, then emit draw/dispatch
 		if (!computeSigBound)
 		{
-			DXWrapper::BindComputeResources(clientCmdList, rootSig, pipelineID, rootConstants, numRootConstants); // Sets compute root signature, binds compute descriptor tables
+			DXWrapper::BindComputeResources(clientCmdList, rootSig, rootConstants, numRootConstants); // Sets compute root signature, binds compute descriptor tables
 			computeSigBound = true;
 		}
 
@@ -758,7 +758,7 @@ void Pipeline::PipelineEvent::IssueToCmdList(DXWrapper::DataHandle<D3D_CMD_LIST>
 		}
 
 		auto shader_ptr = Pipeline::DecodeGfxShaderHandle(invocableGFX.shader);
-		DXWrapper::SubmitGraphicsExec(clientCmdList, invocableGFX.numNdces, shader_ptr->pso, pipelineID);
+		DXWrapper::SubmitGraphicsExec(clientCmdList, invocableGFX.numNdces, shader_ptr->pso);
 	}
 
 	// Raytracing support tba...
