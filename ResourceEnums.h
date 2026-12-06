@@ -40,7 +40,8 @@ concept DynamicResourceView = (view == ResourceViews::VBUFFER ||
 	view == ResourceViews::IBUFFER ||
 	view == ResourceViews::STRUCTBUFFER_RW ||
 	view == ResourceViews::TEXTURE_DIRECT_WRITE || view == ResourceViews::TEXTURE_SUPPORTS_SAMPLING ||
-	view == ResourceViews::TEXTURE_RENDER_TARGET || view == ResourceViews::TEXTURE_DEPTH_STENCIL);
+	view == ResourceViews::TEXTURE_RENDER_TARGET || view == ResourceViews::TEXTURE_DEPTH_STENCIL ||
+	view == ResourceViews::RT_SCENE_ACCEL_STRUCTURE);
 
 enum class TextureViews
 {

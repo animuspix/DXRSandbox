@@ -250,7 +250,7 @@ namespace frameTypes
 				RequestBufferTyped<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>,
 				RequestBufferTyped<ResourceViews::TEXTURE_RENDER_TARGET>,
 				RequestBufferTyped<ResourceViews::TEXTURE_DEPTH_STENCIL>,
-				RequestBufferTyped<ResourceViews::RT_ACCEL_STRUCTURE>>;
+				RequestBufferTyped<ResourceViews::RT_SCENE_ACCEL_STRUCTURE>>;
 
 			static constexpr uint32_t maxNdx = std::tuple_size<BufferTuple>::value;
 
@@ -324,7 +324,7 @@ namespace frameTypes
 					RequestBufferTyped<ResourceViews::TEXTURE_SUPPORTS_SAMPLING>(),
 					RequestBufferTyped<ResourceViews::TEXTURE_RENDER_TARGET>(),
 					RequestBufferTyped<ResourceViews::TEXTURE_DEPTH_STENCIL>(),
-					RequestBufferTyped<ResourceViews::RT_ACCEL_STRUCTURE>());
+					RequestBufferTyped<ResourceViews::RT_SCENE_ACCEL_STRUCTURE>());
 
 				std::apply([](auto&... bufferTypes) {
 					((bufferTypes.init()), ...);

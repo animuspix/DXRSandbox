@@ -116,7 +116,7 @@ public:
 		else if constexpr (view == ResourceViews::IBUFFER) return RegisterIBuffer(desc, permissions);
 		else
 		{
-			static_assert(view == ResourceViews::RT_ACCEL_STRUCTURE, "Unhandled resource view");
+			static_assert(view == ResourceViews::RT_SCENE_ACCEL_STRUCTURE, "Unhandled resource view");
 			return RegisterAccelerationStructure(desc, permissions);
 		}
 	}
@@ -143,13 +143,21 @@ public:
 			assert(false && "Depth stencils cannot currently be reused across passes/stages");
 			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
 		case ResourceViews::RT_SCENE_ACCEL_STRUCTURE:
-			assert(false && "Sharing acceleration structures across passes is unimplemented");
-			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
+			return RegisterAccelerationStructure(handle);
 		default:
 			assert(false && "Unsupported view (ResourceViews::NUM_VARIANTS is a counter, not a view)");
 			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
 		}
 	}
+
+	// Acceleration structures
+	// An AS is registered like any other resource (RegisterResource<ResourceViews::RT_SCENE_ACCEL_STRUCTURE>), from an array of
+	// instances of models (see AccelStructDesc/CoreUtils::ASInstanceDesc in ResourceDesc.h). Models refer to vertex/index buffers;
+	// this turns vertex/index buffer handles from RegisterResource into a model, for filling in ASInstanceDesc::model.
+	// Buffers can come from any pipeline. The overload without an ibuffer makes a non-indexed model (a plain triangle list)
+	CoreUtils::ASModelDesc ResolveASModel(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> vbuffer, PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> ibuffer,
+		bool opaque = true, CoreUtils::ASBuildConfig config = {}) const;
+	CoreUtils::ASModelDesc ResolveASModel(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> vbuffer, bool opaque = true, CoreUtils::ASBuildConfig config = {}) const;
 
 	// Write new contents into this pass's constant buffer (CPU-visible upload memory)
 	void UpdateCBufferData(CPUMemory::ByteSpan bytes);
@@ -209,7 +217,7 @@ private:
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterDepthStencil(GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL>::resrc_desc desc, GPUResrcPermSetTextures accessSettings);
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterVBuffer(GPUResource<ResourceViews::VBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterIBuffer(GPUResource<ResourceViews::IBUFFER>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
-	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterAccelerationStructure(GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterAccelerationStructure(GPUResource<ResourceViews::RT_SCENE_ACCEL_STRUCTURE>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings);
 
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterCBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedCBufferHandle);
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterStructBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedStructBufferHandle);
@@ -218,6 +226,7 @@ private:
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterRenderTarget(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedRenderTargetHandle);
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterVBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedVbufferHandle);
 	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterIBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedIbufferHandle);
+	PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> RegisterAccelerationStructure(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedASHandle);
 
 	PipelineDependency* dependencies = nullptr;
 	uint32_t numDependencies = 0;

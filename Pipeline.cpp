@@ -62,14 +62,14 @@ public:
 	bool iBufferRegistered = false;
 	bool resolvedIlayout = false;
 
-	GPUResource<ResourceViews::RT_ACCEL_STRUCTURE> pipelineAS;
+	GPUResource<ResourceViews::RT_SCENE_ACCEL_STRUCTURE> pipelineAS;
 	uint32_t asBindingIndex;
 	bool asRegistered = false;
 
 	ResourceView renderTargets[CoreConstants::maxNumRenderTargetsPerPipeline()];
 	uint32_t numRenderTargets = 0;
 
-	// Pass-local resources (not shareable): depth-stencil, vertex/index buffers and acceleration structures carry per-pipeline
+	// Pass-local resources (not shareable): depth-stencil and vertex/index buffers carry per-pipeline
 	// state (DSV/IA views, input layouts), so these stay as full GPUResources owned by the pass that registered them
 	GPUResource<ResourceViews::TEXTURE_DEPTH_STENCIL> depthStencilTex;
 	bool depthStencilTexRegistered = false;
@@ -246,7 +246,7 @@ const uint32_t Pipeline::GetBindingIndex(PipelineObjectHandle<PIPELINE_OBJ_TYPES
 	case ResourceViews::TEXTURE_DIRECT_WRITE:
 	case ResourceViews::TEXTURE_SUPPORTS_SAMPLING:
 		return LookupView(handle).bindingIndex;
-	case ResourceViews::RT_ACCEL_STRUCTURE:
+	case ResourceViews::RT_SCENE_ACCEL_STRUCTURE:
 		assert(pipelineData[id].asRegistered);
 		return pipelineData[id].asBindingIndex;
 	default:
@@ -366,15 +366,44 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterIBuffer(GPURes
 	return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(0, ResourceViews::IBUFFER, id);
 }
 
-PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterAccelerationStructure(GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings)
+CoreUtils::ASModelDesc Pipeline::ResolveASModel(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> vbuffer, PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> ibuffer,
+	bool opaque, CoreUtils::ASBuildConfig config) const
+{
+	assert(ibuffer.objFmt == ResourceViews::IBUFFER);
+	const PipelineObjectBundle& ibufferOwner = pipelineData[static_cast<uint32_t>(ibuffer.srcPipelineID)];
+	assert(ibufferOwner.iBufferRegistered);
+
+	CoreUtils::ASModelDesc model = ResolveASModel(vbuffer, opaque, config);
+	model.iBuffer = ibufferOwner.ibuffer.GetResrcHandle();
+	model.indexed = true;
+	return model;
+}
+
+CoreUtils::ASModelDesc Pipeline::ResolveASModel(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> vbuffer, bool opaque, CoreUtils::ASBuildConfig config) const
+{
+	assert(vbuffer.objFmt == ResourceViews::VBUFFER);
+	const PipelineObjectBundle& vbufferOwner = pipelineData[static_cast<uint32_t>(vbuffer.srcPipelineID)];
+	assert(vbufferOwner.vbufferRegistered);
+
+	CoreUtils::ASModelDesc model = {};
+	model.vBuffer = vbufferOwner.vbuffer.GetResrcHandle();
+	model.indexed = false;
+	model.opaque = opaque;
+	model.config = config;
+	return model;
+}
+
+// The AS's instances only need to stay alive until this returns; their data is copied into the AS's instance buffer
+PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterAccelerationStructure(GPUResource<ResourceViews::RT_SCENE_ACCEL_STRUCTURE>::resrc_desc desc, GPUResrcPermSetGeneric accessSettings)
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
+	assert(!currBundle.asRegistered && "One acceleration structure per pipeline (it can instance any number of models)");
 
-	currBundle.pipelineAS = GPUResource<ResourceViews::RT_ACCEL_STRUCTURE>();
+	currBundle.pipelineAS = GPUResource<ResourceViews::RT_SCENE_ACCEL_STRUCTURE>();
 	currBundle.pipelineAS.InitFromScratch(desc, accessSettings, id);
 	currBundle.asRegistered = true;
 
-	return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(0, ResourceViews::RT_ACCEL_STRUCTURE, id);
+	return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(0, ResourceViews::RT_SCENE_ACCEL_STRUCTURE, id);
 }
 
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterCBuffer(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedCBufferHandle)
@@ -448,6 +477,22 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterIBuffer(Pipeli
 	return {};
 }
 
+// Acceleration structures share freely: nothing about them is per-pass (no views besides the SRV each pass makes in ResolveBindings,
+// and no state transitions), so the destination pass just binds the same TLAS
+PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterAccelerationStructure(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedASHandle)
+{
+	assert(sharedASHandle.objFmt == ResourceViews::RT_SCENE_ACCEL_STRUCTURE);
+	const PipelineObjectBundle& srcBundle = pipelineData[static_cast<uint32_t>(sharedASHandle.srcPipelineID)];
+	assert(srcBundle.asRegistered);
+
+	PipelineObjectBundle& currBundle = pipelineData[id];
+	assert(!currBundle.asRegistered && "One acceleration structure per pipeline (it can instance any number of models)");
+	currBundle.pipelineAS = srcBundle.pipelineAS;
+	currBundle.asRegistered = true;
+
+	return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(0, ResourceViews::RT_SCENE_ACCEL_STRUCTURE, id);
+}
+
 void Pipeline::EnableStaticSamplers()
 {
 	pointSamplerEnabled = true;
@@ -481,7 +526,7 @@ void Pipeline::ResolveBindings()
 	currBundle.CopyBindingOrder(bindList.dynamicResourceBindingOrder);
 
 	// Acceleration structures
-	bindList.topLevelAS = currBundle.pipelineAS.GetResrcHandle().second; // Top-level ASes are what's bound; they're composed from bottom-level ones
+	bindList.topLevelAS = currBundle.pipelineAS.GetResrcHandle(); // Only the TLAS is bound; its instances point the GPU at their BLASes
 	bindList.tlasEnabled = currBundle.asRegistered;
 
 	// Samplers
@@ -576,7 +621,7 @@ void Pipeline::ResolveInputLayout()
 	PipelineObjectBundle& currBundle = pipelineData[id];
 	assert(currBundle.vbufferRegistered);
 
-	GPUResource<ResourceViews::VBUFFER>::resrc_desc_vbuffer_fmt desc = currBundle.vbuffer.GetDesc();
+	VBufferDesc desc = currBundle.vbuffer.GetDesc();
 	currBundle.ilayout = DXWrapper::ResolveInputLayout(desc.eltFmts, desc.eltSemantics, desc.numEltsPerVert);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <DirectXMath.h>
 #include "CPUMemory.h"
 
 namespace CoreConstants
@@ -27,27 +28,30 @@ namespace CoreConstants
 
 namespace CoreUtils
 {
-	// Specified per-model
-	struct BLASConfig
+	// Build settings for an acceleration structure. Given once per model (applies to that model's internal BLAS) and once for
+	// the AS as a whole (applies to the TLAS over the instances); both map onto D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS
+	struct ASBuildConfig
 	{
-		bool updatable; // Allow updating the AS through [API::UpdateAccelStruct] (unimplemented atm). This can be faster than performing a full rebuild.
-		bool minimal_footprint; // Request the driver to minimize the AS's memory footprint, possibly with a perf hit for hit tests/AS build
+		bool updatable = false; // ALLOW_UPDATE: lets the structure be refit in place later (cheaper than a rebuild when only positions/transforms move). Unimplemented atm
+		bool minimal_footprint = false; // MINIMIZE_MEMORY: smaller result buffer, at some cost to build and/or trace speed
 
-		// Acceleration structures can be built quickly, or perform fast hit tests, but not both
+		// PREFER_FAST_TRACE builds a better tree (slower to build, faster to trace); PREFER_FAST_BUILD the reverse.
+		// Static geometry wants FAST_TRACE; things rebuilt every frame usually want FAST_BUILD
 		enum class AS_PERF_PRIORITY
 		{
 			FAST_TRACE,
 			FAST_BUILD
 		};
 
-		AS_PERF_PRIORITY perfPriority;
+		AS_PERF_PRIORITY perfPriority = AS_PERF_PRIORITY::FAST_TRACE;
 	};
 
-	// Traditional SRT transform
+	// Traditional SRT transform (uniform scale, then rotation, then translation)
+	// Converted to the row-major 3x4 object->world matrix D3D12 instances carry, inside DXWrapper
 	struct Transform
 	{
-		float scale;
-		DirectX::XMFLOAT3 translation;
-		DirectX::XMFLOAT4 rotation; // Quaternion
+		float scale = 1.0f;
+		DirectX::XMFLOAT3 translation = { 0.0f, 0.0f, 0.0f };
+		DirectX::XMFLOAT4 rotation = { 0.0f, 0.0f, 0.0f, 1.0f }; // Quaternion (identity)
 	};
 }

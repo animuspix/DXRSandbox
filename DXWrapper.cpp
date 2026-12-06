@@ -15,6 +15,7 @@
 
 #include "CPUMemory.h"
 #include "ResourceEnums.h"
+#include "ResourceDesc.h" // Acceleration structure inputs (CoreUtils::ASInstanceDesc)
 
 // Core rendering utilities
 using namespace Microsoft::WRL;
@@ -38,18 +39,11 @@ uint64_t nextFenceValue = 1; // 0 is the fence's initial value, so it means "not
 
 // Variant-agnostic resource type; allows packing abstract resources together and smoothly supporting multiple views/resource)
 // (=> filling in some indirection buffers & adding a supported variant + variant offset)
-enum RT_DISAMBIG_OPTIONS
-{
-	NOT_RT_AS,
-	RT_BLAS,
-	RT_TLAS
-};
 
 struct D3DResource
 {
 	ComPtr<ID3D12Resource> resrc = nullptr;
-	ResourceViews curr_variant = ResourceViews::CBUFFER; // The view the resource was created with (its "home" view, see GetHomeView); per-pass views are tracked by Frame. BLAS and TLAS structures both carry the [RT_ACCEL_STRUCTURE] variant for compatibility with user-facing RHI code
-	RT_DISAMBIG_OPTIONS rt_settings = NOT_RT_AS; // Required to disambiguate BLAS/TLAS structure specializations for resource comparisons + safe AS updates
+	ResourceViews curr_variant = ResourceViews::CBUFFER; // The view the resource was created with (its "home" view, see GetHomeView); per-pass views are tracked by Frame. Only TLASes live here (as RT_SCENE_ACCEL_STRUCTURE); BLASes are internal, see BLASRecord
 
 	bool is_variant_supported[(int32_t)ResourceViews::NUM_VARIANTS] = {}; // Probably unreasonably high, but a safe upper bound + better than handing staleness if we set a lower cap and end up needing more
 	bool initialized = false; // Resources are expected to be initialized with copies/clears either immediately on creation, or sometime before their first use
@@ -58,6 +52,17 @@ struct D3DResource
 constexpr uint32_t maxResources = CoreConstants::maxNumPipelines * CoreConstants::maxResourcesPerPipeline;
 D3DResource resources[maxResources] = {};
 uint32_t numResources[CoreConstants::maxNumPipelines] = {};
+
+// BLASes are internal and shared: one per distinct model, across every AS and pipeline that instances it. They live in their own
+// table rather than in [resources], since they're never bound and don't belong to any one pipeline (see GenerateAccelStruct)
+struct BLASRecord
+{
+	CoreUtils::ASModelDesc model; // The model this BLAS was built from; used to match later requests
+	ComPtr<ID3D12Resource> resrc;
+};
+constexpr uint32_t maxBLASes = CoreConstants::maxNumPipelines * 4; // Arbitrary; DXRSandbox instances one or two models at most
+BLASRecord blases[maxBLASes] = {};
+uint32_t numBLASes = 0;
 
 // Structbuffer lookups
 struct StructBuffer
@@ -650,12 +655,16 @@ void DXWrapper::Deinit()
 	WaitForGPUIdle();
 
 	// Release resources
-	// Every slot, not just [numResources] per pipeline: GenerateAccelStructForGeometry sets numResources to an absolute index (a stage 2 fix),
-	// so counting per pipeline can miss resources. Resetting an empty ComPtr is a no-op
+	// Every slot, not just [numResources] per pipeline (simpler, and resetting an empty ComPtr is a no-op)
 	for (D3DResource& resource : resources)
 	{
 		resource.resrc.Reset();
 	}
+	for (BLASRecord& blas : blases)
+	{
+		blas.resrc.Reset();
+	}
+	numBLASes = 0;
 
 	// Any upload events that were never recorded
 	for (BufferUploadEvent& event : bufferUploadEvents)
@@ -1221,8 +1230,8 @@ D3D12_RESOURCE_STATES decodeVariantToState(ResourceViews variant)
 		return D3D12_RESOURCE_STATE_RENDER_TARGET;
 	case ResourceViews::TEXTURE_DEPTH_STENCIL:
 		return D3D12_RESOURCE_STATE_DEPTH_WRITE; // Tough, could justify DEPTH_WRITE or DEPTH_READ depending on context
-	case ResourceViews::RT_ACCEL_STRUCTURE:
-		return D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+	case ResourceViews::RT_SCENE_ACCEL_STRUCTURE:
+		return D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE; // Permanent; AS buffers never transition
 	default:
 		assert(false); // Unimplemented resource view
 		return D3D12_RESOURCE_STATE_COMMON;
@@ -1962,54 +1971,6 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateRayPSO(const char* precompiled
 	return handle;
 }
 
-// AS scratch resources have to be allocated on the default heap so they can be referenced by the default-heap-only BLAS/TLAS (yeahh big gross & inconsistent, need to research)
-// AS resources in general have very different requirements to generic resources, so make them take a different path to regular [PlaceResource] calls
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-enum class AS_ALLOC_OPTIONS
-{
-	SCRATCH,
-	BLAS,
-	TLAS
-};
-
-ComPtr<ID3D12Resource> AllocASResource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initState, D3D12_CLEAR_VALUE* clearVal, uint64_t resrcFootprint, AS_ALLOC_OPTIONS asAllocSettings, uint32_t resrcOffset)
-{
-	switch (asAllocSettings)
-	{
-		// Temporary placed resource (held by the current frame version's tmpResrcPool until the GPU is done with it)
-		// Pre-existing issue, for the stage 2 AS rework: scratch is placed at the GPU-only heap's current offset without advancing it,
-		// so it overlaps whatever is placed next
-	case AS_ALLOC_OPTIONS::SCRATCH:
-	{
-		ComPtr<ID3D12Resource>& scratch = AcquireTmpResource();
-		device->CreatePlacedResource(resourceHeaps[GPU_ONLY_HEAP].Get(), heapOffsets[GPU_ONLY_HEAP], &desc, initState, clearVal, IID_PPV_ARGS(&scratch));
-		return scratch;
-	}
-
-	// Regular placed default resources ^_^
-	case AS_ALLOC_OPTIONS::BLAS:
-	{
-		device->CreatePlacedResource(resourceHeaps[UPLOAD_HEAP].Get(), heapOffsets[UPLOAD_HEAP], &desc, initState, clearVal, IID_PPV_ARGS(&resources[resrcOffset].resrc));
-		return resources[resrcOffset].resrc;
-	}
-	case AS_ALLOC_OPTIONS::TLAS:
-	{
-		device->CreatePlacedResource(resourceHeaps[UPLOAD_HEAP].Get(), heapOffsets[UPLOAD_HEAP], &desc, initState, clearVal, IID_PPV_ARGS(&resources[resrcOffset + 1].resrc)); // TLASes are always allocated adjacent to BLASes
-		return resources[resrcOffset + 1].resrc;
-	}
-
-	// Shouldn't be reachable, something very borky if we get here
-	default:
-	{
-		assert(false);
-		DebugBreak();
-		return resources[resrcOffset].resrc; // Garbage return value
-		break;
-	}
-	}
-}
-
 uint64_t AlignResrcFootprint(uint64_t footprint, uint64_t alignment)
 {
 	const uint64_t alignOffset = alignment - (footprint % alignment);
@@ -2514,137 +2475,161 @@ DXWrapper::DataHandle<D3D_VBUFFER> DXWrapper::GenerateVertexBuffer(uint32_t foot
 	return handle;
 }
 
-// Very different to regular resource setup; need to plug-in IBO & VBO resource handles, and allocate as a write-allowed buffer (even though we bind as read-only - might need a transition there)
-// See: https://github.com/microsoft/DirectX-Graphics-Samples/blob/master/Samples/Desktop/D3D12Raytracing/src/D3D12RaytracingHelloWorld/D3D12RaytracingHelloWorld.cpp
-void DXWrapper::GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandle, DataHandle<D3D_IBUFFER>* ibufHandle, DataHandle<D3D_ACCELSTRUCT_BLAS>* blasOut, DataHandle<D3D_ACCELSTRUCT_TLAS>* tlasOut, GPUResrcPermSetGeneric accessSettings, CoreUtils::BLASConfig asConfig, uint32_t pipelineID)
+// Acceleration structures
+// ///////////////////////
+//
+// Rules that apply to every AS buffer (BLAS and TLAS alike):
+// - Created in D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, and never transitioned out of it (not even to COMMON or
+//   COPY_DEST; the debug layer rejects it). Builds write them; AS-to-AS copies (clone/compact/serialize) go through
+//   CopyRaytracingAccelerationStructure. Ordering between a build and whatever reads the result is a UAV barrier, not a transition
+// - Placed in a DEFAULT (GPU-only) heap, with D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, because builds write them as UAVs
+// - Start addresses aligned to D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT (256B)
+// The buffers around a build are ordinary resources:
+// - Scratch: UNORDERED_ACCESS, DEFAULT heap, ALLOW_UNORDERED_ACCESS; only needed until the build finishes, so it's short-term
+//   (aligned to the same 256B). Two builds sharing one scratch buffer need a UAV barrier on it between them
+// - Build inputs (vertex/index buffers for a BLAS, the instance buffer for a TLAS): NON_PIXEL_SHADER_RESOURCE in a DEFAULT heap,
+//   or GENERIC_READ in an UPLOAD heap. Vertex/index buffers rest in VERTEX_AND_CONSTANT_BUFFER/INDEX_BUFFER, so they need a
+//   transition to NON_PIXEL_SHADER_RESOURCE (and back) around BLAS builds
+// BLASes themselves live in [blases] (see BLASRecord, near [resources])
+
+static bool SameASModel(const CoreUtils::ASModelDesc& a, const CoreUtils::ASModelDesc& b)
 {
-	// Validate input geometry
-	//////////////////////////
+	return a.vBuffer.index == b.vBuffer.index &&
+		a.indexed == b.indexed &&
+		(!a.indexed || a.iBuffer.index == b.iBuffer.index) &&
+		a.opaque == b.opaque &&
+		a.config.updatable == b.config.updatable &&
+		a.config.minimal_footprint == b.config.minimal_footprint &&
+		a.config.perfPriority == b.config.perfPriority;
+}
 
-	// Input vertices are required to be position/padding only (so just one element)
-	assert(vbufferEltCountsPerVert[vbufHandle.index] == 1);
+static D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS ASBuildFlags(const CoreUtils::ASBuildConfig& config)
+{
+	D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
+	if (config.updatable) flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+	if (config.minimal_footprint) flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY;
+	flags |= (config.perfPriority == CoreUtils::ASBuildConfig::AS_PERF_PRIORITY::FAST_BUILD) ?
+		D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD :
+		D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+	return flags;
+}
 
-	// Supported vbuffer/ibuffer formats found here (assumes target devices support raytracing tier 1.1):
-	// https://docs.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_raytracing_geometry_triangles_desc
-	DXGI_FORMAT vbufFmt = vbufferEltFmtsPerVert[vbufHandle.index].fmts[0];
-	assert(vbufFmt == DXGI_FORMAT_R32G32_FLOAT || vbufFmt == DXGI_FORMAT_R32G32B32_FLOAT || vbufFmt == DXGI_FORMAT_R16G16_FLOAT || vbufFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-		vbufFmt == DXGI_FORMAT_R16G16_SNORM || vbufFmt == DXGI_FORMAT_R16G16B16A16_SNORM || vbufFmt == DXGI_FORMAT_R16G16B16A16_UNORM || vbufFmt == DXGI_FORMAT_R16G16_UNORM ||
-		vbufFmt == DXGI_FORMAT_R10G10B10A2_UNORM || vbufFmt == DXGI_FORMAT_R8G8B8A8_UNORM || vbufFmt == DXGI_FORMAT_R8G8_UNORM || vbufFmt == DXGI_FORMAT_R8G8B8A8_SNORM ||
-		vbufFmt == DXGI_FORMAT_R8G8_SNORM);
+// Scale -> rotate -> translate, as the row-major 3x4 object->world matrix D3D12 instances carry (Transform[row][column], with
+// the translation in the last column)
+static void ASInstanceTransform(const CoreUtils::Transform& transform, FLOAT out[3][4])
+{
+	using namespace DirectX;
+	const XMMATRIX m = XMMatrixAffineTransformation(XMVectorReplicate(transform.scale), XMVectorZero(),
+		XMLoadFloat4(&transform.rotation), XMLoadFloat3(&transform.translation));
 
-	const bool ibufSet = ibufHandle != nullptr;
-	DXGI_FORMAT ibufFmt = DXGI_FORMAT_UNKNOWN;
-	if (ibufSet)
+	// DirectXMath matrices are row-vector (translation in the last row); D3D's instance transform is column-vector (translation in
+	// the last column). XMFLOAT3X4 is the column-major 3x4 layout, and XMStoreFloat3x4 transposes as it stores, which is exactly
+	// the conversion needed
+	XMFLOAT3X4 rows;
+	XMStoreFloat3x4(&rows, m);
+	memcpy(out, &rows, sizeof(FLOAT) * 12);
+}
+
+static D3D12_RAYTRACING_INSTANCE_FLAGS ASInstanceFlags(const CoreUtils::ASInstanceDesc& instance)
+{
+	D3D12_RAYTRACING_INSTANCE_FLAGS flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+	if (instance.triangleFlags & CoreUtils::ASInstanceDesc::TRIANGLES_CULL_DISABLE) flags |= D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+	if (instance.triangleFlags & CoreUtils::ASInstanceDesc::TRIANGLES_FRONT_CCW) flags |= D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE;
+	if (instance.opacity == CoreUtils::ASInstanceDesc::OPACITY::FORCE_OPAQUE) flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
+	if (instance.opacity == CoreUtils::ASInstanceDesc::OPACITY::FORCE_NON_OPAQUE) flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
+	return flags;
+}
+
+// Find or build the BLAS for [model]; returns its GPU address, for instance descs to point at
+static D3D12_GPU_VIRTUAL_ADDRESS ResolveBLAS(const CoreUtils::ASModelDesc& model)
+{
+	for (uint32_t i = 0; i < numBLASes; i++)
 	{
-		ibufFmt = indexBufferDescriptors[pipelineID].Format;
-
-		// DXGI_FORMAT_UNKNOWN is reserved for AS's without associated index buffers (i.e. its an only a valid setting when [ibufHandle] is [nullptr])
-		assert(ibufFmt == DXGI_FORMAT_R32_UINT || ibufFmt == DXGI_FORMAT_R16_UINT || ibufFmt == DXGI_FORMAT_R32_SINT || ibufFmt == DXGI_FORMAT_R32_UINT);
+		if (SameASModel(blases[i].model, model))
+		{
+			return blases[i].resrc->GetGPUVirtualAddress();
+		}
 	}
 
-	// Fill-out geometry description
-	D3D12_RAYTRACING_GEOMETRY_DESC geoDesc = {};
-	geoDesc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES; // No AABBs/experimental intersection shaders for us, yet - might experiment with them later
-	geoDesc.Triangles.IndexBuffer = ibufSet ? GetGPUAddress(*ibufHandle) : NULL;
-	geoDesc.Triangles.IndexCount = ibufSet ? indexBufferDescriptors[pipelineID].SizeInBytes / getTextureFormatSize(ibufFmt) : NULL;
-	geoDesc.Triangles.IndexFormat = ibufFmt; // Nullity here resolved during validation (see above)
-	geoDesc.Triangles.Transform3x4 = NULL; // Too much hassle to implement this, leaving it untouched & asking consumers to use alternative workflows instead
-	geoDesc.Triangles.VertexFormat = vbufFmt;
-	geoDesc.Triangles.VertexCount = vertexBufferDescriptors[pipelineID].SizeInBytes / vertexBufferDescriptors[pipelineID].StrideInBytes;
-	geoDesc.Triangles.VertexBuffer.StartAddress = GetGPUAddress(vbufHandle);
-	geoDesc.Triangles.VertexBuffer.StrideInBytes = vertexBufferDescriptors[pipelineID].StrideInBytes;
-	geoDesc.Flags = !asConfig.hasCutouts ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION; // Masking duplicate AnyHits seems like a reasonable option to set in the background for cutout AS's
+	assert(numBLASes < maxBLASes && "Out of BLAS slots; raise maxBLASes");
+	BLASRecord& blas = blases[numBLASes];
+	blas.model = model;
 
-	// Resolve build flags
-	D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS buildFlags = (asConfig.minimal_footprint ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE) |
-		(asConfig.updatable ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE) |
-		(asConfig.perfPriority == CoreUtils::BLASConfig::AS_PERF_PRIORITY::FAST_BUILD ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD :
-			D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE);
+	// TODO(Kate): build the BLAS
+	// 1. Describe the geometry: a D3D12_RAYTRACING_GEOMETRY_DESC of type TRIANGLES
+	//    - VertexBuffer.StartAddress = GetGPUAddress(model.vBuffer); StrideInBytes and the vertex count come from this vertex buffer
+	//      (vertexBufferDescriptors is indexed by pipeline, so look the VB up by its own handle rather than a pipeline ID)
+	//    - VertexFormat = the position element's format (vbufferEltFmtsPerVert[model.vBuffer.index].fmts[0]); must be one of the
+	//      formats D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC accepts
+	//    - If model.indexed: IndexBuffer/IndexCount/IndexFormat from model.iBuffer; otherwise IndexBuffer = 0, IndexFormat = UNKNOWN
+	//    - Transform3x4 = 0 (instances carry transforms)
+	//    - Flags = model.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION
+	// 2. D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS: Type = BOTTOM_LEVEL, Flags = ASBuildFlags(model.config),
+	//    NumDescs = 1, DescsLayout = ARRAY, pGeometryDescs = &geometry
+	// 3. device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info); ResultDataMaxSizeInBytes and ScratchDataSizeInBytes
+	//    should both be > 0
+	// 4. Place the result buffer (blas.resrc) in the GPU-only heap: ResultDataMaxSizeInBytes rounded up to 256B, initial state
+	//    RAYTRACING_ACCELERATION_STRUCTURE, ALLOW_UNORDERED_ACCESS, and advance heapOffsets[GPU_ONLY_HEAP] past it
+	// 5. Scratch: a short-term UAV buffer of ScratchDataSizeInBytes in a DEFAULT heap (AcquireTmpResource() holds it until the
+	//    frame version retires). Today's per-version heaps are UPLOAD/READBACK only, so this needs a DEFAULT-heap home (a small
+	//    per-version GPU-only heap, or a persistent scratch buffer sized to the largest build)
+	// 6. On BgList(): transition the VB (and IB) to NON_PIXEL_SHADER_RESOURCE, BuildRaytracingAccelerationStructure (Dest =
+	//    blas.resrc address, Scratch = scratch address), then transition them back to their home states
+	// 7. A debug name (blas.resrc->SetName)
+	assert(false && "TODO: BLAS builds (see the steps above)");
 
-	// Describe top/bottom level AS inputs
-	//////////////////////////////////////
+	numBLASes++;
+	return blas.resrc != nullptr ? blas.resrc->GetGPUVirtualAddress() : 0;
+}
 
-	// Top-level inputs don't contain geometry of their own, and instead act as containers for bottom-level acceleration structures
-	// I believe the value of [numDescs] indicates the number of BLAS to associate with each top-level AS
-	// Somewhat sus about this logic in general - should ask CG stackexchange
-	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS topLevelInputs = {};
-	topLevelInputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-	topLevelInputs.Flags = buildFlags;
-	topLevelInputs.NumDescs = 1;
-	topLevelInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+DXWrapper::DataHandle<D3D_ACCELSTRUCT_TLAS> DXWrapper::GenerateAccelStruct(CPUMemory::ArrayAllocHandle<CoreUtils::ASInstanceDesc> instances, CoreUtils::ASBuildConfig config, GPUResrcPermSetGeneric accessSettings, uint32_t pipelineID)
+{
+	// The TLAS takes a regular resource slot in the pipeline's range, like any other bindable resource
+	assert(numResources[pipelineID] < CoreConstants::maxResourcesPerPipeline);
+	const uint32_t tlasNdx = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
+	numResources[pipelineID]++;
 
-	// Bottom-level inputs copy top-level inputs, but with the bottom-level type specified + defined geometry
-	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS bottomLevelInputs = topLevelInputs;
-	bottomLevelInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-	bottomLevelInputs.pGeometryDescs = &geoDesc;
+	D3DResource& tlas = resources[tlasNdx];
+	tlas.curr_variant = ResourceViews::RT_SCENE_ACCEL_STRUCTURE; // Its home state never changes, so Frame doesn't track it
+	tlas.is_variant_supported[static_cast<uint32_t>(ResourceViews::RT_SCENE_ACCEL_STRUCTURE)] = true;
+	tlas.initialized = true; // Built (not cleared) before first use
 
-	// Resolve top/bottom-level build contexts
-	D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuildInfos[2];
-	device->GetRaytracingAccelerationStructurePrebuildInfo(&topLevelInputs, &prebuildInfos[0]);
-	device->GetRaytracingAccelerationStructurePrebuildInfo(&bottomLevelInputs, &prebuildInfos[1]);
-	assert(prebuildInfos[0].ResultDataMaxSizeInBytes == 0); // Nonzero result sizes indicate an error
-	assert(prebuildInfos[1].ResultDataMaxSizeInBytes == 0);
+	// Instance descs, one per instance; each points at its model's BLAS (built on first sight, see ResolveBLAS)
+	const uint32_t numInstances = static_cast<uint32_t>(instances.arrayLen);
+	CPUMemory::ScratchArray<D3D12_RAYTRACING_INSTANCE_DESC> instanceDescs(numInstances > 0 ? numInstances : 1);
+	for (uint32_t i = 0; i < numInstances; i++)
+	{
+		const CoreUtils::ASInstanceDesc& src = instances[i];
+		assert(src.instanceID < (1u << 24) && "Instance IDs are 24 bits");
+		assert(src.hitGroupIndex < (1u << 24) && "Hit-group offsets are 24 bits");
 
-	// Allocate AS resources, in the order scratch -> BLAS -> TLAS
-	// (implemented in [AllocASResource(...)])
-	//////////////////////////////////////////////////////////////
+		D3D12_RAYTRACING_INSTANCE_DESC& dst = instanceDescs[i];
+		ASInstanceTransform(src.transform, dst.Transform);
+		dst.InstanceID = src.instanceID;
+		dst.InstanceMask = src.instanceMask;
+		dst.InstanceContributionToHitGroupIndex = src.hitGroupIndex;
+		dst.Flags = ASInstanceFlags(src);
+		dst.AccelerationStructure = ResolveBLAS(src.model);
+	}
 
-	D3D12_RESOURCE_DESC asResrcDesc;
-	asResrcDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	asResrcDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-	asResrcDesc.Width = std::max(prebuildInfos[0].ScratchDataSizeInBytes, prebuildInfos[1].ScratchDataSizeInBytes);
-	asResrcDesc.Height = 1;
-	asResrcDesc.DepthOrArraySize = 1;
-	asResrcDesc.MipLevels = 1;
-	asResrcDesc.Format = DXGI_FORMAT_UNKNOWN;
-	asResrcDesc.SampleDesc.Count = 1;
-	asResrcDesc.SampleDesc.Quality = NULL;
-	asResrcDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	asResrcDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	// TODO(Kate): build the TLAS
+	// 1. Instance buffer: numInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), 16B aligned, holding instanceDescs. Persistent
+	//    (a later refit/rebuild only rewrites it and records a build). Either an UPLOAD-heap buffer in GENERIC_READ (memcpy in), or a
+	//    GPU-only buffer filled through the normal upload path, then in NON_PIXEL_SHADER_RESOURCE
+	// 2. Inputs: Type = TOP_LEVEL, Flags = ASBuildFlags(config), NumDescs = numInstances, DescsLayout = ARRAY,
+	//    InstanceDescs = the instance buffer's GPU address (never set in the old code, so its TLAS never referenced the BLAS)
+	// 3. Prebuild info -> place tlas.resrc in the GPU-only heap (same rules as BLASes: 256B aligned, RTAS state, UAV flag, advance
+	//    the heap offset) + short-term DEFAULT-heap scratch
+	// 4. On BgList(): a UAV barrier (null resource, or one per BLAS built above) so pending BLAS builds finish first, then
+	//    BuildRaytracingAccelerationStructure, then a UAV barrier on the TLAS so nothing traces it before the build finishes
+	// numInstances == 0 is legal (InstanceDescs can be 0); rays against an empty TLAS miss everything
+	(void)config;
+	(void)accessSettings; // AS access is fixed: read through an SRV, written only by builds
+	assert(false && "TODO: TLAS builds (see the steps above)");
 
-	auto asResrcFootprint = [](uint64_t bytes, uint64_t alignment) { return bytes + (alignment - (bytes % alignment)); };
-	const auto& scratchResrc = AllocASResource(asResrcDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, asResrcFootprint(asResrcDesc.Width, asResrcDesc.Alignment), AS_ALLOC_OPTIONS::SCRATCH, 0); // Writes into temp data, not pipeline resources
-
-	asResrcDesc.Width = prebuildInfos[0].ResultDataMaxSizeInBytes;
-
-	uint32_t blasNdx = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
-	resources[blasNdx].resrc = AllocASResource(asResrcDesc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, asResrcFootprint(asResrcDesc.Width, asResrcDesc.Alignment), AS_ALLOC_OPTIONS::TLAS, blasNdx);
-	resources[blasNdx].curr_variant = ResourceViews::RT_ACCEL_STRUCTURE;
-	resources[blasNdx].is_variant_supported[(int32_t)ResourceViews::RT_ACCEL_STRUCTURE] = true;
-	resources[blasNdx].rt_settings = RT_BLAS;
-
-	asResrcDesc.Width = prebuildInfos[1].ResultDataMaxSizeInBytes;
-	uint32_t tlasNdx = blasNdx + 1;
-	resources[tlasNdx].resrc = AllocASResource(asResrcDesc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, asResrcFootprint(asResrcDesc.Width, asResrcDesc.Alignment), AS_ALLOC_OPTIONS::BLAS, tlasNdx);
-	resources[tlasNdx].curr_variant = ResourceViews::RT_ACCEL_STRUCTURE;
-	resources[tlasNdx].is_variant_supported[(int32_t)ResourceViews::RT_ACCEL_STRUCTURE] = true;
-	resources[tlasNdx].rt_settings = RT_TLAS;
-
-	// Fill-out descriptions for bottom/top-level acceleration structures
-	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC blasBuildDesc, tlasBuildDesc;
-	blasBuildDesc.Inputs = bottomLevelInputs;
-	blasBuildDesc.ScratchAccelerationStructureData = scratchResrc->GetGPUVirtualAddress();
-	blasBuildDesc.DestAccelerationStructureData = resources[blasNdx].resrc->GetGPUVirtualAddress();
-
-	tlasBuildDesc.Inputs = topLevelInputs;
-	tlasBuildDesc.ScratchAccelerationStructureData = scratchResrc->GetGPUVirtualAddress();
-	tlasBuildDesc.DestAccelerationStructureData = resources[tlasNdx].resrc->GetGPUVirtualAddress();
-
-	// Fire-off [::BuildRayTracingAccelerationStructure] calls on the background cmd-list with the descriptions we filled-out before
-	BgList()->BuildRaytracingAccelerationStructure(&blasBuildDesc, 0, nullptr);
-
-	// Not sure how important this barrier is
-	D3D12_RESOURCE_BARRIER uavBarrier = {};
-	uavBarrier.UAV.pResource = resources[tlasNdx].resrc.Get();
-	BgList()->ResourceBarrier(1, &uavBarrier);
-
-	// Passed our bottom-level set-up, resolve the top-level AS now
-	BgList()->BuildRaytracingAccelerationStructure(&tlasBuildDesc, 0, nullptr);
-
-	// Export handles
-	blasOut->index = blasNdx;
-	tlasOut->index = tlasNdx;
-	numResources[pipelineID] = tlasNdx + 1;
+	DataHandle<D3D_ACCELSTRUCT_TLAS> handle;
+	handle.index = tlasNdx;
+	return handle;
 }
 
 DXWrapper::DataHandle<D3D_CMD_LIST> DXWrapper::CreateCmdList(wchar_t* label, uint32_t frameVersion)
@@ -2698,7 +2683,7 @@ void DXWrapper::BindGFX_Resources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle
 	cmdList->SetGraphicsRoot32BitConstants(0, numRootConstants, rootConstants, 0);
 
 	// If drawing to the backbuffer, transition its resource to RENDER_TARGET before drawing/binding.
-	// Frame versions are tied to back-buffers (see XPlatConstants::numFramesInFlight), so this list always draws to the buffer matching its version;
+	// Frame versions are tied to back-buffers (see CoreConstants::numFramesInFlight), so this list always draws to the buffer matching its version;
 	// the matching transition back to PRESENT is recorded at the end of the pass (ReturnBackBufferForPresent)
 	const bool backBufferDraw = writesToBackBuffer[pipelineID];
 	if (backBufferDraw)

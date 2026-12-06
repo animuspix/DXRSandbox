@@ -553,7 +553,8 @@ public:
 	// Walk the passes in submission order, tracking each texture's view. Whenever a pass needs a texture in a different
 	// state than the previous pass left it in, that pass gets an entry transition. After the last pass, every texture is
 	// returned to its home (creation) state, so each frame starts from the same states and baked command-lists can be replayed.
-	// Buffers are skipped; see Pipeline::CollectTextureAccesses
+	// Buffers and acceleration structures are skipped; see Pipeline::CollectTextureAccesses. (AS buffers can never leave the
+	// RAYTRACING_ACCELERATION_STRUCTURE state, so there's nothing to track for them)
 	void ResolvePassTransitions()
 	{
 		struct TrackedTexture

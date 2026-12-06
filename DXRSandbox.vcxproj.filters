@@ -42,10 +42,13 @@
     <ClInclude Include="ResourceTraits.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ResourceDesc.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="Math.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="XPlatformUtilities.h">
+    <ClInclude Include="CoreUtilities.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="CPUMemory.h">

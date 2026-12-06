@@ -215,6 +215,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="CPUMemory.h" />
+    <ClInclude Include="CoreUtilities.h" />
     <ClInclude Include="DXWrapper.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="GPUResource.h" />
@@ -222,10 +223,10 @@
     <ClInclude Include="Pipeline.h" />
     <ClInclude Include="RasterSettings.h" />
     <ClInclude Include="ResourceEnums.h" />
+    <ClInclude Include="ResourceDesc.h" />
     <ClInclude Include="ResourceTraits.h" />
     <ClInclude Include="Shader.h" />
     <ClInclude Include="targetver.h" />
-    <ClInclude Include="XPlatformUtilities.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="CPUMemory.cpp" />

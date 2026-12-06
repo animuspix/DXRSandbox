@@ -13,6 +13,12 @@
 #include "CPUMemory.h"
 #include <array>
 
+// Acceleration structure inputs are defined with the other resource descriptions (ResourceDesc.h), which build on DXWrapper's handles
+namespace CoreUtils
+{
+	struct ASInstanceDesc;
+}
+
 // Useful links
 // https://github.com/microsoft/DirectX-Graphics-Samples/blob/master/Samples/Desktop/D3D12Raytracing/src/D3D12RaytracingHelloWorld/D3D12RaytracingHelloWorld.cpp
 // https://docs.microsoft.com/en-us/windows/win32/direct3d12/ray-generation-shader
@@ -110,8 +116,8 @@ public:
 		DYNAMICALLY_ORDERED_BINDINGS dynamicResourceBindingOrder[CoreConstants::maxResourcesPerPipeline];
 
 		// Staging textures cannot be accessed from shader code
-		DataHandle<D3D_ACCELSTRUCT_TLAS> topLevelAS; // SRV; top-level AS are composed from bottom-level ASes, so only the top-level AS needs to be bound
-		// Only one AS per-pipeline (matches one vbo/ibo for each)
+		DataHandle<D3D_ACCELSTRUCT_TLAS> topLevelAS; // SRV; the top-level AS is all that's bound, since its instances point the GPU at their BLASes
+		// One AS per pipeline (it can instance any number of models)
 		bool tlasEnabled;
 
 		// Static samplers are hardcoded, and every frame's root signature declares both (point in s0, linear in s1),
@@ -252,28 +258,31 @@ public:
 		NameResourceInternal(resrcHandle.index, name);
 	}
 
-	// Users are expected to merge vbuffers/ibuffers in high-level code if they want them in the same acceleration structure - the overall design philosophy for DXRSandbox is too flexible
-	// to do that work automatically without introducing unexpected behaviour, or requiring heavy validation on input buffers
-	// [asConfig.hasCutouts] indicates whether the geometry in the AS we're building uses cutout transparency - when you have solid geometry, and an RGBA texture indicates areas that shouldn't be rendered (like for foliage or wire fencing - an alpha threshold sets which areas should be "cut-out" from the rendered mesh)
-	// Rendering without cutouts, or batching them into a separate AS from regular surfaces, can enable driver optimizations that ignore space inside the mesh. It also means the driver knows it won't hit cutouts if this AS is bound, so it can avoid checking for them completely and immediately jump to
-	// the regular "hit" shading stage when rays intersect geometry (instead of checking for cutouts, checking if an any-hit shader is bound, etc)
-	// Need links here
-	// ///////////////
-	// ///////////////
+	// Acceleration structures
+	// //////////////////////
 	//
-	// Geometry submitted for AS builds has to contain position data only - it can't have bundled materials, UVs, etc. It can have data such as mesh indices stuffed in the alpha part of each vertex, so an easy way to get that data back is to make read-only buffers of per-vertex mesh data,
-	// bind all those along with the AS, and use the mesh indices extracted from the position data to retrieve the correct materials & UVs for each triangle.
-	// This approach generalizes well for rasterization - position/ID vbuffers are very low bandwidth, so they can be easily drawn onto a fullscreen target & shaded in a separate pass, kind-of like a discount version of the "deferred rendering" technique.
-	// Not actually certain about this - documentation mentions using the last value for stride quite a bit. I'll see whether the embedded IDs work once I get to testing ^_^'
+	// Create an acceleration structure (AS) over [instances], each placing a model (vertex buffer + optional index buffer) in the scene.
+	// The returned handle is the top-level AS (TLAS), the only part of an AS that shaders bind (RaytracingAccelerationStructure, as
+	// an SRV in the bindless heap). Bottom-level ASes (BLASes) are internal: one per distinct model, shared by every instance and
+	// every AS that uses that model. See CoreUtils::ASInstanceDesc (ResourceDesc.h) for what each instance carries.
 	//
-	// Submitted geometry is expected to be in worldspace rather than local-space - although DX offers a utility to do the conversion, its pretty gross, and requires the address of a transform matrix on the GPU. Users can either prepare geometry ahead of time (using a GPU copy + compute pass,
-	// making a copy on the CPU side before set-up & transforming the copy's vertices before upload...), or adapt their workflows to use world-space vertices globally instead of local-space.
+	// What happens (all on the background list, ahead of the first frame that uses the AS):
+	//   1. Each model resolves to a BLAS: an existing one if the same buffers + settings were seen before, otherwise a new one
+	//      (sized with GetRaytracingAccelerationStructurePrebuildInfo, placed in the GPU-only heap, build recorded)
+	//   2. The instances are written as D3D12_RAYTRACING_INSTANCE_DESCs (BLAS GPU address, 3x4 transform, ID, mask, hit-group
+	//      offset, flags) into an instance buffer
+	//   3. A UAV barrier orders the BLAS builds before the TLAS build, which reads the instance buffer
 	//
-	// [ibufHandle] takes a pointer because index buffers are optional for AS setup in DX12; AS set-up without an ibuffer will use doubled-up triangles instead, just like with rastered geometry
-	// No source data since vbuffer/ibuffer have been allocated already
-
-	static void GenerateBLAS_ForGeometry(DataHandle<D3D_VBUFFER> vbufHandle, DataHandle<D3D_IBUFFER>* ibufHandle, DataHandle<D3D_ACCELSTRUCT_BLAS>* blasOut, GPUResrcPermSetGeneric accessSettings, CoreUtils::BLASConfig asConfig, uint32_t pipelineID);
-	static void GenerateTLAS_FromInstances(CPUMemory::ArrayAllocHandle<CoreUtils::BLASInstanceData> instanceData, DataHandle<D3D_ACCELSTRUCT_TLAS>* tlasOut, GPUResrcPermSetGeneric accessSettings, uint32_t pipelineID);
+	// Notes on the inputs:
+	// - Vertex buffers can be interleaved. The build reads one position (the vertex format) per stride, starting at the buffer's
+	//   first byte, and skips everything else, so the position has to be the first element
+	// - Without an index buffer, vertices are a plain triangle list (0-1-2, 3-4-5, ...)
+	// - Geometry can stay in local space; each instance's transform takes it to world space at no extra build cost
+	// - To find out what a ray hit, shaders get InstanceID() (the application's per-instance value), InstanceIndex(), GeometryIndex()
+	//   and PrimitiveIndex() (which triangle), plus barycentrics; no IDs need packing into vertex data
+	//
+	// numInstances == 0 is legal; rays traced against an empty AS miss everything
+	static DataHandle<D3D_ACCELSTRUCT_TLAS> GenerateAccelStruct(CPUMemory::ArrayAllocHandle<CoreUtils::ASInstanceDesc> instances, CoreUtils::ASBuildConfig config, GPUResrcPermSetGeneric accessSettings, uint32_t pipelineID);
 
 	// Create a command list for work-submission outside the core DX interface. Lists are baked: recorded once for [frameVersion], then
 	// replayed (IssueWork) on every frame that uses that version. Recording binds that version's descriptor heap and, for passes drawing
@@ -299,7 +308,7 @@ public:
 	// Record the back-buffer's return to PRESENT, if [pipelineID] draws to it; call at the end of that pipeline's pass
 	static void ReturnBackBufferForPresent(DataHandle<D3D_CMD_LIST> cmds, uint8_t pipelineID);
 
-	// The frame version being recorded/submitted this frame (cycles through XPlatConstants::numFramesInFlight)
+	// The frame version being recorded/submitted this frame (cycles through CoreConstants::numFramesInFlight)
 	static uint32_t CurrentFrameVersion();
 
 	// Block until the GPU has finished all submitted work (e.g. before re-baking command lists)
@@ -310,7 +319,7 @@ public:
 	static void IssueWork(DataHandle<D3D_CMD_LIST> work);
 
 	// Finish the frame: submit its remaining background work, present, then move to the next frame version.
-	// Frames are versioned (XPlatConstants::numFramesInFlight copies of allocators, staging memory and cbuffer data), so the CPU
+	// Frames are versioned (CoreConstants::numFramesInFlight copies of allocators, staging memory and cbuffer data), so the CPU
 	// can record the next frame while the GPU works on this one. The CPU only waits here, and only if the GPU is still busy with the
 	// last frame that used the version being reused
 	static void PresentLastFrame();
