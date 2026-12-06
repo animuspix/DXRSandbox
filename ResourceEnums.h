@@ -20,7 +20,7 @@ enum class ResourceViews
 
 	// Staging resourceses are unsupported (fully replaced by queued uploads/downloads)
 
-	RT_ACCEL_STRUCTURE,
+	RT_SCENE_ACCEL_STRUCTURE, // TLAS
 	NUM_VARIANTS
 };
 

@@ -12,8 +12,8 @@ public:
 
 	static void Init(Scene* scene);
 	
-	static XPlatUtils::BakedGeoBuffers& ViewGeo();
-	static XPlatUtils::BakedGeoBuffers& SceneGeo();
+	static CoreUtils::BakedGeoBuffers& ViewGeo();
+	static CoreUtils::BakedGeoBuffers& SceneGeo();
 	static Material& SceneMaterial();
 };
 

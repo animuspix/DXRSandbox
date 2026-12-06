@@ -7,7 +7,7 @@
 
 #include "RasterSettings.h"
 #include "ResourceEnums.h"
-#include "XPlatformUtilities.h"
+#include "CoreUtilities.h"
 #include "Math.h"
 
 #include "CPUMemory.h"
@@ -86,15 +86,15 @@ public:
 		DataHandle<D3D_CBUFFER> cbuffer; // CBV
 		bool cbufferEnabled;
 
-		DataHandle<D3D_STRUCTBUFFER> structbuffers[XPlatConstants::maxResourcesPerPipeline]; // UAVs
+		DataHandle<D3D_STRUCTBUFFER> structbuffers[CoreConstants::maxResourcesPerPipeline]; // UAVs
 		uint32_t numStructbuffers;
 
 		// Vertex buffers & index buffers are bound directly on the input assembler, not through the root signature
 
-		DataHandle<D3D_TEXTURE> rwTextures[XPlatConstants::maxResourcesPerPipeline]; // UAVs
+		DataHandle<D3D_TEXTURE> rwTextures[CoreConstants::maxResourcesPerPipeline]; // UAVs
 		uint32_t numRWTextures;
 
-		DataHandle<D3D_TEXTURE> readOnlyTextures[XPlatConstants::maxResourcesPerPipeline]; // SRVs
+		DataHandle<D3D_TEXTURE> readOnlyTextures[CoreConstants::maxResourcesPerPipeline]; // SRVs
 		uint32_t numReadOnlyTextures;
 
 		// Order needs to be specified for root-signature resources (besides cbuffers), since they're accessed
@@ -107,7 +107,7 @@ public:
 			TEXTURE_RW
 		};
 
-		DYNAMICALLY_ORDERED_BINDINGS dynamicResourceBindingOrder[XPlatConstants::maxResourcesPerPipeline];
+		DYNAMICALLY_ORDERED_BINDINGS dynamicResourceBindingOrder[CoreConstants::maxResourcesPerPipeline];
 
 		// Staging textures cannot be accessed from shader code
 		DataHandle<D3D_ACCELSTRUCT_TLAS> topLevelAS; // SRV; top-level AS are composed from bottom-level ASes, so only the top-level AS needs to be bound
@@ -121,8 +121,8 @@ public:
 
 	struct BindingMetadata
 	{
-		uint64_t orderedUntypedResourceHandles[XPlatConstants::maxResourcesPerPipeline] = {};
-		uint32_t descriptorIndices[XPlatConstants::maxResourcesPerPipeline] = {}; // Index into the frame's descriptor heap, per resource above
+		uint64_t orderedUntypedResourceHandles[CoreConstants::maxResourcesPerPipeline] = {};
+		uint32_t descriptorIndices[CoreConstants::maxResourcesPerPipeline] = {}; // Index into the frame's descriptor heap, per resource above
 		uint32_t numResources;
 
 		DataHandle<D3D_ROOTSIG> rootsig; // Index is the frame ID; every pipeline in a frame shares one root signature + descriptor heap
@@ -271,7 +271,9 @@ public:
 	//
 	// [ibufHandle] takes a pointer because index buffers are optional for AS setup in DX12; AS set-up without an ibuffer will use doubled-up triangles instead, just like with rastered geometry
 	// No source data since vbuffer/ibuffer have been allocated already
-	static void GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandle, DataHandle<D3D_IBUFFER>* ibufHandle, DataHandle<D3D_ACCELSTRUCT_BLAS>* blasOut, DataHandle<D3D_ACCELSTRUCT_TLAS>* tlasOut, GPUResrcPermSetGeneric accessSettings, XPlatUtils::AccelStructConfig asConfig, uint32_t pipelineID);
+
+	static void GenerateBLAS_ForGeometry(DataHandle<D3D_VBUFFER> vbufHandle, DataHandle<D3D_IBUFFER>* ibufHandle, DataHandle<D3D_ACCELSTRUCT_BLAS>* blasOut, GPUResrcPermSetGeneric accessSettings, CoreUtils::BLASConfig asConfig, uint32_t pipelineID);
+	static void GenerateTLAS_FromInstances(CPUMemory::ArrayAllocHandle<CoreUtils::BLASInstanceData> instanceData, DataHandle<D3D_ACCELSTRUCT_TLAS>* tlasOut, GPUResrcPermSetGeneric accessSettings, uint32_t pipelineID);
 
 	// Create a command list for work-submission outside the core DX interface. Lists are baked: recorded once for [frameVersion], then
 	// replayed (IssueWork) on every frame that uses that version. Recording binds that version's descriptor heap and, for passes drawing

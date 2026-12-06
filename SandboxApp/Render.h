@@ -35,7 +35,7 @@ public:
 	};
 
 	// Command-lists generated here
-	void Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& sceneGeo, XPlatUtils::BakedGeoBuffers& viewGeo, Material& material, CPUMemory::SingleAllocHandle<FrameConstants> frameConstants);
+	void Init(HWND hwnd, RENDER_MODE mode, CoreUtils::BakedGeoBuffers& sceneGeo, CoreUtils::BakedGeoBuffers& viewGeo, Material& material, CPUMemory::SingleAllocHandle<FrameConstants> frameConstants);
 
 	// Update constant buffer data (e.g. time, film SPD, camera transforms...)
 	void UpdateFrameConstants(CPUMemory::SingleAllocHandle<FrameConstants> frameConstants);

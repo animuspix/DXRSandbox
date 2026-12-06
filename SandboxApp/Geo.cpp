@@ -2,8 +2,8 @@
 #include "GeoLoader.h"
 #include "..\CPUMemory.h"
 
-XPlatUtils::BakedGeoBuffers viewGeo = {};
-XPlatUtils::BakedGeoBuffers sceneGeo = {};
+CoreUtils::BakedGeoBuffers viewGeo = {};
+CoreUtils::BakedGeoBuffers sceneGeo = {};
 
 Material material = {};
 
@@ -117,12 +117,12 @@ void Geo::Init(Scene* scene)
     viewGeo.ibufferDesc.resrcName = L"viewGeoNdces";
 }
 
-XPlatUtils::BakedGeoBuffers& Geo::ViewGeo()
+CoreUtils::BakedGeoBuffers& Geo::ViewGeo()
 {
     return viewGeo;
 }
 
-XPlatUtils::BakedGeoBuffers& Geo::SceneGeo()
+CoreUtils::BakedGeoBuffers& Geo::SceneGeo()
 {
     return sceneGeo;
 }

@@ -142,7 +142,7 @@ public:
 		case ResourceViews::TEXTURE_DEPTH_STENCIL:
 			assert(false && "Depth stencils cannot currently be reused across passes/stages");
 			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
-		case ResourceViews::RT_ACCEL_STRUCTURE:
+		case ResourceViews::RT_SCENE_ACCEL_STRUCTURE:
 			assert(false && "Sharing acceleration structures across passes is unimplemented");
 			return PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>();
 		default:
@@ -221,7 +221,7 @@ private:
 
 	PipelineDependency* dependencies = nullptr;
 	uint32_t numDependencies = 0;
-	static constexpr uint32_t maxNumDependencies = XPlatConstants::maxResourcesPerPipeline;
+	static constexpr uint32_t maxNumDependencies = CoreConstants::maxResourcesPerPipeline;
 
 	// DXRSandbox shouldn't need dynamic samplers yet
 	// (+ we'll be able to add more static samplers for a while before we get to that point)
@@ -300,7 +300,7 @@ private:
 	uint32_t frameID = 0;
 
 	// Resolved by the owning Frame, re-recorded on every bake
-	static constexpr uint32_t maxPassTransitions = XPlatConstants::maxResourcesPerPipeline;
+	static constexpr uint32_t maxPassTransitions = CoreConstants::maxResourcesPerPipeline;
 	DXWrapper::PassTransition entryTransitions[maxPassTransitions] = {};
 	uint32_t numEntryTransitions = 0;
 	DXWrapper::PassTransition exitTransitions[maxPassTransitions] = {};

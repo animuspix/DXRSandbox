@@ -55,9 +55,9 @@ struct D3DResource
 	bool initialized = false; // Resources are expected to be initialized with copies/clears either immediately on creation, or sometime before their first use
 };
 
-constexpr uint32_t maxResources = XPlatConstants::maxNumPipelines * XPlatConstants::maxResourcesPerPipeline;
+constexpr uint32_t maxResources = CoreConstants::maxNumPipelines * CoreConstants::maxResourcesPerPipeline;
 D3DResource resources[maxResources] = {};
-uint32_t numResources[XPlatConstants::maxNumPipelines] = {};
+uint32_t numResources[CoreConstants::maxNumPipelines] = {};
 
 // Structbuffer lookups
 struct StructBuffer
@@ -76,7 +76,7 @@ uint32_t cbufferStrides[maxResources]; // Indexed directly using resource indice
 // Vertex-buffer lookups
 struct VertEltFormats
 {
-	DXGI_FORMAT fmts[XPlatConstants::maxEltsPerVertex];
+	DXGI_FORMAT fmts[CoreConstants::maxEltsPerVertex];
 };
 VertEltFormats vbufferEltFmtsPerVert[maxResources];
 uint32_t vbufferEltCountsPerVert[maxResources];
@@ -99,7 +99,7 @@ struct FrameDescriptorDomain
 	// One copy of the heap per frame version. The copies hold the same descriptors at the same slots, except for versioned
 	// (CPU-written) resources, whose descriptors point at that version's copy of the data. Shaders never see the difference:
 	// a slot index means the same thing in every copy, and each frame binds its own version's heap
-	ComPtr<ID3D12DescriptorHeap> heaps[XPlatConstants::numFramesInFlight];
+	ComPtr<ID3D12DescriptorHeap> heaps[CoreConstants::numFramesInFlight];
 	ComPtr<ID3D12RootSignature> rootSig;
 
 	// Which (resource, view) each descriptor slot holds, for de-duplicating views across stages
@@ -121,27 +121,27 @@ struct FrameDescriptorDomain
 		numDescriptors = 0;
 	}
 };
-FrameDescriptorDomain frameDescriptorDomains[XPlatConstants::maxNumFrames];
+FrameDescriptorDomain frameDescriptorDomains[CoreConstants::maxNumFrames];
 
 // Pipeline-state-objects
 /////////////////////////
 
 // One PSO per graphics shader. Passes that draw straight to the back-buffer used to get one PSO per back-buffer, but PSOs only
 // depend on the render-target *format*, which every back-buffer shares; the back-buffer itself is chosen by the RTV (see BindGFX_Resources)
-ComPtr<ID3D12PipelineState> gfx_psos[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumGfxShaders] = {};
-ComPtr<ID3D12PipelineState> compute_psos[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumComputeShaders] = {};
-uint32_t numGFX_PSOs[XPlatConstants::maxNumPipelines] = {};
-uint32_t numCompute_PSOs[XPlatConstants::maxNumPipelines] = {};
+ComPtr<ID3D12PipelineState> gfx_psos[CoreConstants::maxNumPipelines * CoreConstants::maxNumGfxShaders] = {};
+ComPtr<ID3D12PipelineState> compute_psos[CoreConstants::maxNumPipelines * CoreConstants::maxNumComputeShaders] = {};
+uint32_t numGFX_PSOs[CoreConstants::maxNumPipelines] = {};
+uint32_t numCompute_PSOs[CoreConstants::maxNumPipelines] = {};
 
 // Records whether a pipeline will draw to the back-buffer, so we can correctly transition it to/from a render-target and back
-bool writesToBackBuffer[XPlatConstants::maxNumPipelines] = {};
+bool writesToBackBuffer[CoreConstants::maxNumPipelines] = {};
 
 // Recording the current back-buffer index each frame
 uint8_t currBackBuffer = 0;
 
 // + "state objects" for raytracing
-ComPtr<ID3D12StateObject> rt_psos[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumRaytracingShaders];
-uint32_t numRT_PSOs[XPlatConstants::maxNumPipelines] = {};
+ComPtr<ID3D12StateObject> rt_psos[CoreConstants::maxNumPipelines * CoreConstants::maxNumRaytracingShaders];
+uint32_t numRT_PSOs[CoreConstants::maxNumPipelines] = {};
 
 // Input layouts for raster pipelines
 // Clever memory safety things here are obsolesced by [tracked_ptr], but easier to keep them and take the performance hit than refactor
@@ -185,15 +185,15 @@ InputLayoutDesc rasterInputLayouts[maxResources]; // Worst-case scenario where a
 uint32_t numInputLayouts = 0;
 
 // Primitive topologies for raster pipelines
-D3D12_PRIMITIVE_TOPOLOGY gfx_topologies[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumGfxShaders] = {};
+D3D12_PRIMITIVE_TOPOLOGY gfx_topologies[CoreConstants::maxNumPipelines * CoreConstants::maxNumGfxShaders] = {};
 
 // Command-lists
 // Client command lists are baked: recorded once for one frame version, then replayed every frame that uses that version.
 // Each has its own allocator, which is only reset when the list is re-baked (see ResetCmdList)
-ComPtr<ID3D12GraphicsCommandList> cmdLists[XPlatConstants::maxNumPipelines];
-ComPtr<ID3D12CommandAllocator> cmdAllocators[XPlatConstants::maxNumPipelines];
-uint32_t cmdListVersions[XPlatConstants::maxNumPipelines] = {}; // The frame version (and so back-buffer + descriptor heap) each list records for
-bool cmdListsOpen[XPlatConstants::maxNumPipelines];
+ComPtr<ID3D12GraphicsCommandList> cmdLists[CoreConstants::maxNumPipelines];
+ComPtr<ID3D12CommandAllocator> cmdAllocators[CoreConstants::maxNumPipelines];
+uint32_t cmdListVersions[CoreConstants::maxNumPipelines] = {}; // The frame version (and so back-buffer + descriptor heap) each list records for
+bool cmdListsOpen[CoreConstants::maxNumPipelines];
 
 uint32_t numCmdLists = 0;
 
@@ -211,12 +211,12 @@ struct PipelineDescriptorHeaps
 		depthStencilViews.Reset();
 	}
 };
-PipelineDescriptorHeaps descriptorHeaps[XPlatConstants::maxNumPipelines];
+PipelineDescriptorHeaps descriptorHeaps[CoreConstants::maxNumPipelines];
 
-D3D12_CPU_DESCRIPTOR_HANDLE rtvDescriptorPtrs[XPlatConstants::maxNumRenderTargetsPerPipeline() * XPlatConstants::maxNumPipelines] = {};
-D3D12_CPU_DESCRIPTOR_HANDLE dsvDescriptorPtrs[XPlatConstants::maxNumPipelines] = {};
+D3D12_CPU_DESCRIPTOR_HANDLE rtvDescriptorPtrs[CoreConstants::maxNumRenderTargetsPerPipeline() * CoreConstants::maxNumPipelines] = {};
+D3D12_CPU_DESCRIPTOR_HANDLE dsvDescriptorPtrs[CoreConstants::maxNumPipelines] = {};
 
-uint32_t numRTV_Descriptors[XPlatConstants::maxNumPipelines] = {};
+uint32_t numRTV_Descriptors[CoreConstants::maxNumPipelines] = {};
 
 // Resource-specific descriptor accessors
 // Required because these are bound on the input-assembler instead of through regular shader root descriptors, so we can't JIT
@@ -247,8 +247,8 @@ static void RecordOutputMergerView(uint64_t resrcNdx, D3D12_CPU_DESCRIPTOR_HANDL
 
 // Resource-specific descriptors
 // These are generated directly without using a descriptor heap (idk why?), so we can store them directly here instead of indirecting like we do above
-D3D12_INDEX_BUFFER_VIEW indexBufferDescriptors[XPlatConstants::maxNumPipelines];
-D3D12_VERTEX_BUFFER_VIEW vertexBufferDescriptors[XPlatConstants::maxNumPipelines];
+D3D12_INDEX_BUFFER_VIEW indexBufferDescriptors[CoreConstants::maxNumPipelines];
+D3D12_VERTEX_BUFFER_VIEW vertexBufferDescriptors[CoreConstants::maxNumPipelines];
 
 // Hardcoded texture samplers
 D3D12_STATIC_SAMPLER_DESC staticSamplers[DXWrapper::STATIC_SAMPLERS::NUM_STATIC_SAMPLERS];
@@ -269,7 +269,7 @@ static ID3D12GraphicsCommandList4* BgList()
 	return bgCmdList.Get();
 }
 
-constexpr uint32_t maxTmpResources = XPlatConstants::maxResourcesPerPipeline * XPlatConstants::maxNumPipelines;
+constexpr uint32_t maxTmpResources = CoreConstants::maxResourcesPerPipeline * CoreConstants::maxNumPipelines;
 
 // Persistent GPU memory, placed into linearly (never rewound)
 // The upload heap holds CPU-written resources that live as long as the app (cbuffers, one copy per frame version); the GPU-only heap holds everything else.
@@ -286,9 +286,9 @@ constexpr uint32_t maxBytesPerHeap = 1024 * 1024 * 112; // 112MB heaps, to fit e
 // Per-version staging memory. Startup uploads (geometry, textures, PRNG streams...) all land in the first version, so staging gets a full heap's worth;
 // readbacks are debug-only, so the versions split one heap's worth between them (the same total as the old single download heap)
 constexpr uint32_t stagingBytesPerVersion = maxBytesPerHeap;
-constexpr uint32_t readbackBytesPerVersion = maxBytesPerHeap / XPlatConstants::numFramesInFlight;
+constexpr uint32_t readbackBytesPerVersion = maxBytesPerHeap / CoreConstants::numFramesInFlight;
 
-constexpr uint32_t maxResourceBytes = (maxBytesPerHeap * NUM_HEAP_TYPES) + ((stagingBytesPerVersion + readbackBytesPerVersion) * XPlatConstants::numFramesInFlight);
+constexpr uint32_t maxResourceBytes = (maxBytesPerHeap * NUM_HEAP_TYPES) + ((stagingBytesPerVersion + readbackBytesPerVersion) * CoreConstants::numFramesInFlight);
 
 // Total RHI usage is assumed to be total resource usage + 10MB worth of descriptors/shaders/etc (hopefully plenty)
 constexpr uint32_t nonResourceBytesEstimated = 10 * 1024 * 1024;
@@ -385,7 +385,7 @@ struct FrameVersion
 	uint32_t numReadbacks = 0;
 };
 
-FrameVersion frameVersions[XPlatConstants::numFramesInFlight];
+FrameVersion frameVersions[CoreConstants::numFramesInFlight];
 uint32_t currVersion = 0;
 
 // Reserve the next short-term resource slot in the current version
@@ -519,7 +519,7 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 	swapChainDesc.SampleDesc.Count = 1; // Manual surface multisampling
 	swapChainDesc.SampleDesc.Quality = 0;
 	swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_BACK_BUFFER; // This is the main presentation swap-chain
-	swapChainDesc.BufferCount = XPlatConstants::numBackBuffers;
+	swapChainDesc.BufferCount = CoreConstants::numBackBuffers;
 	swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
 	swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 	swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
@@ -547,7 +547,7 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 	// Per-version allocators + staging memory
 	////////////////////////////////////////////////////////////////////////////
 
-	for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+	for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 	{
 		FrameVersion& version = frameVersions[v];
 		hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&version.bgCmdAlloc));
@@ -559,6 +559,7 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 		version.readbackOffset = 0;
 		version.fenceValue = 0;
 	}
+
 	currVersion = 0;
 
 	// Background command list; starts open on the first version's allocator, and is reopened on whichever version is current after every submission
@@ -573,22 +574,22 @@ bool DXWrapper::Init(HWND hwnd, uint32_t screenWidth, uint32_t screenHeight, boo
 
 	// Descriptor-heap & descriptor-heap pointer setup
 	// Lots of duplicate code here - good case for a helper function
-	for (uint32_t i = 0; i < XPlatConstants::maxNumPipelines; i++)
+	for (uint32_t i = 0; i < CoreConstants::maxNumPipelines; i++)
 	{
 		// CBV/SRV/UAV heaps are per-frame now (see FrameDescriptorDomain); samplers are all static
 		D3D12_DESCRIPTOR_HEAP_DESC descHeapDesc[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES] = {};
 		descHeapDesc[2].Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-		descHeapDesc[2].NumDescriptors = XPlatConstants::maxResourcesPerPipeline;
+		descHeapDesc[2].NumDescriptors = CoreConstants::maxResourcesPerPipeline;
 		descHeapDesc[2].Flags = D3D12_DESCRIPTOR_HEAP_FLAGS::D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 		descHeapDesc[2].NodeMask = 0; // No plans for multi-adapter support ^_^'
 
 		descHeapDesc[3].Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-		descHeapDesc[3].NumDescriptors = XPlatConstants::maxResourcesPerPipeline;
+		descHeapDesc[3].NumDescriptors = CoreConstants::maxResourcesPerPipeline;
 		descHeapDesc[3].Flags = D3D12_DESCRIPTOR_HEAP_FLAGS::D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 		descHeapDesc[3].NodeMask = 0; // No plans for multi-adapter support ^_^'
 
 		device->CreateDescriptorHeap(&descHeapDesc[2], IID_PPV_ARGS(&descriptorHeaps[i].renderTargetViews));
-		rtvDescriptorPtrs[i * XPlatConstants::maxNumRenderTargetsPerPipeline()] = descriptorHeaps[i].renderTargetViews->GetCPUDescriptorHandleForHeapStart();
+		rtvDescriptorPtrs[i * CoreConstants::maxNumRenderTargetsPerPipeline()] = descriptorHeaps[i].renderTargetViews->GetCPUDescriptorHandleForHeapStart();
 
 		device->CreateDescriptorHeap(&descHeapDesc[3], IID_PPV_ARGS(&descriptorHeaps[i].depthStencilViews));
 		dsvDescriptorPtrs[i] = descriptorHeaps[i].depthStencilViews->GetCPUDescriptorHandleForHeapStart();
@@ -664,31 +665,31 @@ void DXWrapper::Deinit()
 	}
 
 	// Release per-frame descriptor heaps + root signatures
-	for (uint32_t i = 0; i < XPlatConstants::maxNumFrames; i++)
+	for (uint32_t i = 0; i < CoreConstants::maxNumFrames; i++)
 	{
 		frameDescriptorDomains[i].Reset();
 	}
 
 	// Release PSOs for each "pipeline"
-	for (uint32_t i = 0; i < XPlatConstants::maxNumPipelines; i++)
+	for (uint32_t i = 0; i < CoreConstants::maxNumPipelines; i++)
 	{
 		for (uint32_t j = 0; j < numGFX_PSOs[i]; j++)
 		{
-			gfx_psos[(i * XPlatConstants::maxNumGfxShaders) + j].Reset();
+			gfx_psos[(i * CoreConstants::maxNumGfxShaders) + j].Reset();
 		}
 
 		for (uint32_t j = 0; j < numCompute_PSOs[i]; j++)
 		{
-			compute_psos[(i * XPlatConstants::maxNumComputeShaders) + j].Reset();
+			compute_psos[(i * CoreConstants::maxNumComputeShaders) + j].Reset();
 		}
 
 		for (uint32_t j = 0; j < numRT_PSOs[i]; j++)
 		{
-			rt_psos[(i * XPlatConstants::maxNumRaytracingShaders) + j].Reset();
+			rt_psos[(i * CoreConstants::maxNumRaytracingShaders) + j].Reset();
 		}
 	}
 
-	for (uint32_t i = 0; i < XPlatConstants::maxNumPipelines; i++)
+	for (uint32_t i = 0; i < CoreConstants::maxNumPipelines; i++)
 	{
 		// Release descriptor heaps
 		descriptorHeaps[i].Reset();
@@ -926,7 +927,7 @@ static void InitFrameDescriptorDomain(FrameDescriptorDomain& domain)
 	// Everything else is reached through ResourceDescriptorHeap[] in shaders, so there are no tables to manage
 	D3D12_ROOT_PARAMETER1 rootParams[1] = {};
 	rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-	rootParams[0].Constants.Num32BitValues = XPlatConstants::maxNumRootConstants;
+	rootParams[0].Constants.Num32BitValues = CoreConstants::maxNumRootConstants;
 	rootParams[0].Constants.RegisterSpace = 0;
 	rootParams[0].Constants.ShaderRegister = 0;
 	rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -987,7 +988,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE DescriptorSlotCPUHandle(const FrameDescriptor
 
 DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindList, uint32_t frameID)
 {
-	assert(frameID < XPlatConstants::maxNumFrames);
+	assert(frameID < CoreConstants::maxNumFrames);
 	FrameDescriptorDomain& domain = frameDescriptorDomains[frameID];
 	if (domain.heaps[0] == nullptr)
 	{
@@ -999,11 +1000,11 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 	// Binding metadata, exported back to the pipeline so it can hand descriptor indices to shaders
 	BindingMetadata metadata = {};
 	auto record = [&metadata](uint64_t resrcNdx, uint32_t slot)
-	{
-		metadata.orderedUntypedResourceHandles[metadata.numResources] = resrcNdx;
-		metadata.descriptorIndices[metadata.numResources] = slot;
-		metadata.numResources++;
-	};
+		{
+			metadata.orderedUntypedResourceHandles[metadata.numResources] = resrcNdx;
+			metadata.descriptorIndices[metadata.numResources] = slot;
+			metadata.numResources++;
+		};
 
 	// Constant buffer (one per frame, shared by every stage, so it ends up with one descriptor slot)
 	// Cbuffers are versioned: each heap copy's CBV points at that version's copy of the data
@@ -1015,7 +1016,7 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 		if (d.isNew)
 		{
 			const uint32_t stride = GetCBufferStride(bindList.cbuffer);
-			for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+			for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 			{
 				D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc;
 				cbvDesc.BufferLocation = GetGPUAddress(bindList.cbuffer) + (static_cast<uint64_t>(v) * stride);
@@ -1045,7 +1046,7 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; // All textures are currently 2D, though that might change in the future
 				uavDesc.Texture2D.MipSlice = 0;
 				uavDesc.Texture2D.PlaneSlice = 0;
-				for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+				for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 				{
 					device->CreateUnorderedAccessView(resources[ndx].resrc.Get(), nullptr, &uavDesc, DescriptorSlotCPUHandle(domain, v, slot));
 				}
@@ -1068,7 +1069,7 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 				uavDesc.Buffer.StructureByteStride = structBufferData[ndx].stride;
 				uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE; // No bytebuffers in DXRSandbox yet
 				uavDesc.Buffer.CounterOffsetInBytes = 0; // No counter resources (append/consume buffers) in DXRSandbox atm
-				for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+				for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 				{
 					device->CreateUnorderedAccessView(resources[ndx].resrc.Get(), nullptr, &uavDesc, DescriptorSlotCPUHandle(domain, v, slot));
 				}
@@ -1091,7 +1092,7 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 				srvDesc.Texture2D.MostDetailedMip = 0;
 				srvDesc.Texture2D.PlaneSlice = 0;
 				srvDesc.Texture2D.ResourceMinLODClamp = 0;
-				for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+				for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 				{
 					device->CreateShaderResourceView(resources[ndx].resrc.Get(), &srvDesc, DescriptorSlotCPUHandle(domain, v, slot));
 				}
@@ -1114,7 +1115,7 @@ DXWrapper::BindingMetadata DXWrapper::ResolveDescriptors(ResourceBindList bindLi
 			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
 			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			srvDesc.RaytracingAccelerationStructure.Location = GetGPUAddress<D3D_ACCELSTRUCT_TLAS>(bindList.topLevelAS);
-			for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+			for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 			{
 				device->CreateShaderResourceView(nullptr, &srvDesc, DescriptorSlotCPUHandle(domain, v, slot)); // AS SRVs take their address from the desc, and the resource must be null
 			}
@@ -1241,7 +1242,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE GenerateRenderTargetView(const ComPtr<ID3D12Resource
 	desc.Texture2D.MipSlice = 0; // Not using these features atm
 	desc.Texture2D.PlaneSlice = 0;
 
-	const uint32_t descPtrNdx = (pipelineID * XPlatConstants::maxNumRenderTargetsPerPipeline());
+	const uint32_t descPtrNdx = (pipelineID * CoreConstants::maxNumRenderTargetsPerPipeline());
 	const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvDescriptorPtrs[descPtrNdx + numRTV_Descriptors[pipelineID]];
 	device->CreateRenderTargetView(resrc.Get(), &desc, rtv);
 	numRTV_Descriptors[pipelineID]++;
@@ -1304,7 +1305,7 @@ void DXWrapper::InsertTransitions(DataHandle<D3D_CMD_LIST> cmds, const PassTrans
 		return;
 	}
 
-	constexpr uint32_t maxBatch = XPlatConstants::maxResourcesPerPipeline;
+	constexpr uint32_t maxBatch = CoreConstants::maxResourcesPerPipeline;
 	assert(numTransitions <= maxBatch);
 
 	D3D12_RESOURCE_BARRIER barriers[maxBatch] = {};
@@ -1570,13 +1571,13 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateComputePSO(const char* precomp
 	psoDesc.CachedPSO.pCachedBlob = nullptr;
 	psoDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
 
-	const uint32_t offs = (pipelineID * XPlatConstants::maxNumComputeShaders) + numCompute_PSOs[pipelineID];
+	const uint32_t offs = (pipelineID * CoreConstants::maxNumComputeShaders) + numCompute_PSOs[pipelineID];
 	HRESULT hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&compute_psos[offs]));
 	assert(SUCCEEDED(hr));
 
 	// Generate handle & return
 	DataHandle<D3D_PSO> psoHandle;
-	psoHandle.index = numCompute_PSOs[pipelineID] + (pipelineID * XPlatConstants::maxNumComputeShaders);
+	psoHandle.index = numCompute_PSOs[pipelineID] + (pipelineID * CoreConstants::maxNumComputeShaders);
 	numCompute_PSOs[pipelineID]++;
 	return psoHandle;
 }
@@ -1698,13 +1699,13 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateGraphicsPSO(const char* precom
 	// Generate graphics PSO
 	////////////////////////
 
-	const uint32_t mainPSO_offs = (pipelineID * XPlatConstants::maxNumGfxShaders) + numGFX_PSOs[pipelineID];
+	const uint32_t mainPSO_offs = (pipelineID * CoreConstants::maxNumGfxShaders) + numGFX_PSOs[pipelineID];
 
-	const uint32_t supportedRenderTargets = std::min(rasterBindlist.numRenderTargets, XPlatConstants::maxNumRenderTargetsPerPipeline());
+	const uint32_t supportedRenderTargets = std::min(rasterBindlist.numRenderTargets, CoreConstants::maxNumRenderTargetsPerPipeline());
 	const bool directBBufDraw = supportedRenderTargets == 0;
 
 	// Back-buffer draws need one RTV per back-buffer; the loop builds those, and the PSO on its first iteration only
-	const uint32_t numRTVSetsNeeded = directBBufDraw ? XPlatConstants::numBackBuffers : 1;
+	const uint32_t numRTVSetsNeeded = directBBufDraw ? CoreConstants::numBackBuffers : 1;
 	for (uint32_t pso_ndx = 0; pso_ndx < numRTVSetsNeeded; pso_ndx++)
 	{
 		// Initial raster setup
@@ -1732,7 +1733,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateGraphicsPSO(const char* precom
 		psoDesc.BlendState.AlphaToCoverageEnable = false;
 		psoDesc.BlendState.IndependentBlendEnable = false;
 
-		for (uint32_t i = 0; i < XPlatConstants::maxNumRenderTargetsPerPipeline(); i++)
+		for (uint32_t i = 0; i < CoreConstants::maxNumRenderTargetsPerPipeline(); i++)
 		{
 			psoDesc.BlendState.RenderTarget[i].BlendEnable = false;
 			psoDesc.BlendState.RenderTarget[i].LogicOpEnable = false;
@@ -1801,7 +1802,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateGraphicsPSO(const char* precom
 		// May want to make this dynamic in the future
 
 		// Render-target info, depth-stencil format
-		memset(psoDesc.RTVFormats, DXGI_FORMAT_UNKNOWN, sizeof(DXGI_FORMAT) * XPlatConstants::maxNumRenderTargetsPerPipeline()); // All undefined render-target views must use DXGI_FORMAT_UNKNOWN
+		memset(psoDesc.RTVFormats, DXGI_FORMAT_UNKNOWN, sizeof(DXGI_FORMAT) * CoreConstants::maxNumRenderTargetsPerPipeline()); // All undefined render-target views must use DXGI_FORMAT_UNKNOWN
 
 		if (!directBBufDraw)
 		{
@@ -1951,7 +1952,7 @@ DXWrapper::DataHandle<D3D_PSO> DXWrapper::GenerateRayPSO(const char* precompiled
 	pipeConfDesc->MaxTraceRecursionDepth = recursionDepth;
 
 	// aaaaaaaaaaaaaaaaaaaaaaaaa
-	const uint32_t offs = (pipelineID * XPlatConstants::maxNumRaytracingShaders) + numRT_PSOs[pipelineID];
+	const uint32_t offs = (pipelineID * CoreConstants::maxNumRaytracingShaders) + numRT_PSOs[pipelineID];
 	device->CreateStateObject(&rtDispatchState, IID_PPV_ARGS(&rt_psos[offs]));
 
 	// Return handle
@@ -2238,7 +2239,7 @@ DXWrapper::DataHandle<D3D_CBUFFER> DXWrapper::GenerateConstantBuffer(uint32_t fo
 	resrcDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
 	resrcDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 	const uint64_t stride = AlignResrcFootprint(footprint, 256); // One copy of the cbuffer's data, CBV-aligned
-	resrcDesc.Width = stride * XPlatConstants::numFramesInFlight; // One copy per frame version (see FrameVersion), so the CPU never writes data the GPU is reading
+	resrcDesc.Width = stride * CoreConstants::numFramesInFlight; // One copy per frame version (see FrameVersion), so the CPU never writes data the GPU is reading
 	resrcDesc.Height = 1;
 	resrcDesc.DepthOrArraySize = 1; // No support for array resources atm
 	resrcDesc.MipLevels = 1;
@@ -2251,7 +2252,7 @@ DXWrapper::DataHandle<D3D_CBUFFER> DXWrapper::GenerateConstantBuffer(uint32_t fo
 	// Create resource
 	// Force GENERIC_READ resource state rather than VERTEX_AND_CONSTANT_BUFFER, since we place cbuffers in the upload heap for convenience
 	// (which only accepts D3D12_RESOURCE_STATE_GENERIC_READ for regular, non-reserved resources)
-	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
+	const uint32_t resrcOffset = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
 	PlaceResource(resrcDesc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, resrcDesc.Width, true, CPUMemory::EmptyByteSpan(), resrcOffset);
 	resources[resrcOffset].curr_variant = ResourceViews::CBUFFER;
 	resources[resrcOffset].is_variant_supported[(uint32_t)ResourceViews::CBUFFER] = true;
@@ -2260,7 +2261,7 @@ DXWrapper::DataHandle<D3D_CBUFFER> DXWrapper::GenerateConstantBuffer(uint32_t fo
 	// Initial data goes into every version
 	if (srcData.HasDefinedElements())
 	{
-		for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+		for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 		{
 			WriteCBufferVersion(resrcOffset, v, srcData);
 		}
@@ -2296,7 +2297,7 @@ DXWrapper::DataHandle<D3D_STRUCTBUFFER> DXWrapper::GenerateStructuredBuffer(uint
 	resrcDesc.Flags = DecodeGenericAccessPermissions(accessSettings);
 
 	// Create resource
-	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
+	const uint32_t resrcOffset = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
 	PlaceResource(resrcDesc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, footprint, false, srcData, resrcOffset);
 	resources[resrcOffset].curr_variant = ResourceViews::STRUCTBUFFER_RW;
 	resources[resrcOffset].is_variant_supported[(uint32_t)ResourceViews::STRUCTBUFFER_RW] = true;
@@ -2357,7 +2358,7 @@ DXWrapper::DataHandle<D3D_TEXTURE> DXWrapper::GenerateStandardTexture(uint32_t w
 		/*textureVariant == TextureViews::RENDER_TARGET ? */D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_RENDER_TARGET;
 
 	// Create resource
-	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
+	const uint32_t resrcOffset = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
 	// Render-targets get an optimized clear value matching ClearUninitializedTargets (only legal on resources that allow render-target use)
 	D3D12_CLEAR_VALUE rtClear = {};
 	rtClear.Format = resrcDesc.Format;
@@ -2403,7 +2404,7 @@ DXWrapper::DataHandle<D3D_TEXTURE> DXWrapper::GenerateDepthStencilTexture(uint32
 	resrcDesc.Flags = DecodeTextureAccessPermissions(accessSettings);
 
 	// Create resource
-	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
+	const uint32_t resrcOffset = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
 	const uint64_t footprint = resrcDesc.Width * resrcDesc.Height * resrcDesc.SampleDesc.Count * getTextureFormatSize(resrcDesc.Format);
 	// Optimized clear value, matching ClearUninitializedTargets
 	D3D12_CLEAR_VALUE dsClear = {};
@@ -2448,7 +2449,7 @@ DXWrapper::DataHandle<D3D_IBUFFER> DXWrapper::GenerateIndexBuffer(uint32_t footp
 	resrcDesc.Flags = DecodeGenericAccessPermissions(accessSettings);
 
 	// Create resource
-	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
+	const uint32_t resrcOffset = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
 	PlaceResource(resrcDesc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_INDEX_BUFFER, nullptr, footprint, false, srcData, resrcOffset);
 	resources[resrcOffset].curr_variant = ResourceViews::IBUFFER;
 	resources[resrcOffset].is_variant_supported[(uint32_t)ResourceViews::IBUFFER] = true;
@@ -2485,7 +2486,7 @@ DXWrapper::DataHandle<D3D_VBUFFER> DXWrapper::GenerateVertexBuffer(uint32_t foot
 	resrcDesc.Flags = DecodeGenericAccessPermissions(accessSettings);
 
 	// Create resource
-	const uint32_t resrcOffset = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
+	const uint32_t resrcOffset = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
 	PlaceResource(resrcDesc, D3D12_RESOURCE_STATES::D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, nullptr, footprint, false, srcData, resrcOffset);
 	resources[resrcOffset].curr_variant = ResourceViews::VBUFFER;
 	resources[resrcOffset].is_variant_supported[(uint32_t)ResourceViews::VBUFFER] = true;
@@ -2515,7 +2516,7 @@ DXWrapper::DataHandle<D3D_VBUFFER> DXWrapper::GenerateVertexBuffer(uint32_t foot
 
 // Very different to regular resource setup; need to plug-in IBO & VBO resource handles, and allocate as a write-allowed buffer (even though we bind as read-only - might need a transition there)
 // See: https://github.com/microsoft/DirectX-Graphics-Samples/blob/master/Samples/Desktop/D3D12Raytracing/src/D3D12RaytracingHelloWorld/D3D12RaytracingHelloWorld.cpp
-void DXWrapper::GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandle, DataHandle<D3D_IBUFFER>* ibufHandle, DataHandle<D3D_ACCELSTRUCT_BLAS>* blasOut, DataHandle<D3D_ACCELSTRUCT_TLAS>* tlasOut, GPUResrcPermSetGeneric accessSettings, XPlatUtils::AccelStructConfig asConfig, uint32_t pipelineID)
+void DXWrapper::GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandle, DataHandle<D3D_IBUFFER>* ibufHandle, DataHandle<D3D_ACCELSTRUCT_BLAS>* blasOut, DataHandle<D3D_ACCELSTRUCT_TLAS>* tlasOut, GPUResrcPermSetGeneric accessSettings, CoreUtils::BLASConfig asConfig, uint32_t pipelineID)
 {
 	// Validate input geometry
 	//////////////////////////
@@ -2557,7 +2558,7 @@ void DXWrapper::GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandl
 	// Resolve build flags
 	D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS buildFlags = (asConfig.minimal_footprint ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE) |
 		(asConfig.updatable ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE) |
-		(asConfig.perfPriority == XPlatUtils::AccelStructConfig::AS_PERF_PRIORITY::FAST_BUILD ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD :
+		(asConfig.perfPriority == CoreUtils::BLASConfig::AS_PERF_PRIORITY::FAST_BUILD ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD :
 			D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE);
 
 	// Describe top/bottom level AS inputs
@@ -2606,7 +2607,7 @@ void DXWrapper::GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandl
 
 	asResrcDesc.Width = prebuildInfos[0].ResultDataMaxSizeInBytes;
 
-	uint32_t blasNdx = (pipelineID * XPlatConstants::maxResourcesPerPipeline) + numResources[pipelineID];
+	uint32_t blasNdx = (pipelineID * CoreConstants::maxResourcesPerPipeline) + numResources[pipelineID];
 	resources[blasNdx].resrc = AllocASResource(asResrcDesc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, asResrcFootprint(asResrcDesc.Width, asResrcDesc.Alignment), AS_ALLOC_OPTIONS::TLAS, blasNdx);
 	resources[blasNdx].curr_variant = ResourceViews::RT_ACCEL_STRUCTURE;
 	resources[blasNdx].is_variant_supported[(int32_t)ResourceViews::RT_ACCEL_STRUCTURE] = true;
@@ -2648,10 +2649,10 @@ void DXWrapper::GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandl
 
 DXWrapper::DataHandle<D3D_CMD_LIST> DXWrapper::CreateCmdList(wchar_t* label, uint32_t frameVersion)
 {
-	assert(frameVersion < XPlatConstants::numFramesInFlight);
+	assert(frameVersion < CoreConstants::numFramesInFlight);
 
 	// Guard against out-of-bounds reads/writes
-	if (numCmdLists < XPlatConstants::maxNumPipelines)
+	if (numCmdLists < CoreConstants::maxNumPipelines)
 	{
 		// Create a command list in the next available slot, with its own allocator (see ResetCmdList)
 		device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocators[numCmdLists]));
@@ -2977,7 +2978,7 @@ void DXWrapper::PresentLastFrame()
 	// Mark the end of this frame's GPU work, then move on to the next frame version + back-buffer.
 	// These advance in lockstep (IssueWork asserts it); the back-buffer index is still read from the swap chain, so a drift would be caught rather than hidden
 	finishedVersion.fenceValue = SignalQueue();
-	currVersion = (currVersion + 1) % XPlatConstants::numFramesInFlight;
+	currVersion = (currVersion + 1) % CoreConstants::numFramesInFlight;
 	currBackBuffer = static_cast<uint8_t>(swapChain->GetCurrentBackBufferIndex());
 
 	// Wait until the GPU has finished the last frame that used the version we're about to reuse (with two versions, the frame before

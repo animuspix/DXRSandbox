@@ -129,7 +129,7 @@ void UpdateComputeConstants(CPUMemory::SingleAllocHandle<Render::FrameConstants>
 // Roughness data (in texture) - sample as normal (so we get GPU interpolation), but constrain UVs to just inside each atlas entry to prevent bleeding (so (width-1, height-1))
 // Roughness processing might be somewhat easier with manual texel loading & blending, unsure
 
-void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& sceneGeo, XPlatUtils::BakedGeoBuffers& viewGeo, Material& material, CPUMemory::SingleAllocHandle<FrameConstants> frameConstants)
+void Render::Init(HWND hwnd, RENDER_MODE mode, CoreUtils::BakedGeoBuffers& sceneGeo, CoreUtils::BakedGeoBuffers& viewGeo, Material& material, CPUMemory::SingleAllocHandle<FrameConstants> frameConstants)
 {
 	// CPU-side source data for GPU resources (triangle buffer, AS seed, PRNG streams) only needs to live until it's uploaded, which
 	// happens when the frame is finalized below; it's scratch, released when Init returns

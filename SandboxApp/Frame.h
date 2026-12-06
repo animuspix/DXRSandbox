@@ -36,7 +36,7 @@ private:
 	};
 
 	// Transient resource reuse between a subset of stages (for reuse across all stages, bind as a persistent resource instead)
-	ResourceShareRequest<id> resrcShareRequests[XPlatConstants::maxResourcesPerPipeline] = {};
+	ResourceShareRequest<id> resrcShareRequests[CoreConstants::maxResourcesPerPipeline] = {};
 	uint32_t numResrcShareRequests = 0;
 
 	struct ComputeShaderDesc
@@ -53,10 +53,10 @@ private:
 		RasterSettings rasterSettings;
 	};
 
-	ComputeShaderDesc frameComputeShaders[XPlatConstants::maxNumComputeShaders];
+	ComputeShaderDesc frameComputeShaders[CoreConstants::maxNumComputeShaders];
 	uint32_t numComputeShaders;
 
-	GraphicsShaderDesc frameGraphicsShaders[XPlatConstants::maxNumGfxShaders];
+	GraphicsShaderDesc frameGraphicsShaders[CoreConstants::maxNumGfxShaders];
 	uint32_t numGraphicsShaders;
 
 	struct TypelessResourceReference
@@ -92,7 +92,7 @@ private:
 		PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> handleAtDestination;
 	};
 
-	TransitionDesc transitions[XPlatConstants::maxResourcesPerPipeline] = {};
+	TransitionDesc transitions[CoreConstants::maxResourcesPerPipeline] = {};
 
 	static constexpr uint32_t eventStageSize = 32;
 	ClearDesc clearEvents[eventStageSize] = {};
@@ -122,7 +122,7 @@ public:
 	// (using submission order alone would be inconsistent/unpredictable)
 	struct SortedResourceKeys
 	{
-		std::array<uint32_t, XPlatConstants::maxNumRootConstants> constants[numStages];
+		std::array<uint32_t, CoreConstants::maxNumRootConstants> constants[numStages];
 		uint32_t numActiveConstants[numStages];
 	};
 
@@ -132,7 +132,7 @@ private:
 	bool finalized = false;
 
 	// The frame's baked command lists, one per frame version; every pass is recorded into each, in order, once (see Bake)
-	DXWrapper::DataHandle<D3D_CMD_LIST> frameCmdLists[XPlatConstants::numFramesInFlight];
+	DXWrapper::DataHandle<D3D_CMD_LIST> frameCmdLists[CoreConstants::numFramesInFlight];
 
 	// Have the frame's command lists been recorded?
 	bool baked = false;
@@ -159,7 +159,7 @@ public:
 		}
 
 		// One command list per frame version for the whole frame; every pass is recorded into each (see Bake)
-		for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+		for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 		{
 			wchar_t cmdListLabel[48] = {};
 			wsprintf(cmdListLabel, L"Sandbox frame %u, version %u", id, v);
@@ -207,7 +207,7 @@ private:
 	template<ResourceViews variant>
 	const uint32_t StageID_FromStageBinding(const frameTypes::StageBindingHandle<variant, id>& sourceHandle) const
 	{
-		return sourceHandle.bindingIndex / XPlatConstants::maxResourcesPerPipeline;
+		return sourceHandle.bindingIndex / CoreConstants::maxResourcesPerPipeline;
 	}
 
 public:
@@ -246,7 +246,7 @@ public:
 	template<ResourceViews view>
 	ReboundResourceHandle ShareResource(frameTypes::StageBindingHandle<view, id> sourceHandle, uint32_t destinationStage)
 	{
-		assert(numResrcShareRequests < XPlatConstants::maxResourcesPerPipeline);
+		assert(numResrcShareRequests < CoreConstants::maxResourcesPerPipeline);
 		resrcShareRequests[numResrcShareRequests].view = view;
 		resrcShareRequests[numResrcShareRequests].srcStageBindingIndex = sourceHandle.bindingIndex;
 		resrcShareRequests[numResrcShareRequests].destinationStage = destinationStage;
@@ -334,7 +334,7 @@ public:
 	void Finalize()
 	{
 		// Scratch memory for pipeline bindings, released when Finalize() returns
-		const uint32_t maxNumBindings = XPlatConstants::maxResourcesPerPipeline * XPlatConstants::maxNumPipelines;
+		const uint32_t maxNumBindings = CoreConstants::maxResourcesPerPipeline * CoreConstants::maxNumPipelines;
 		CPUMemory::ScratchArray<PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>> pipelineHandleStream(maxNumBindings);
 		CPUMemory::ScratchArray<ResourceViews> variantStream(maxNumBindings);
 		CPUMemory::ScratchArray<uint32_t> idStream(maxNumBindings);
@@ -408,8 +408,8 @@ public:
 
 		// Shader registration
 		// Stream-out pipeline shader handles from these
-		ShaderBindingHandle csBindings[XPlatConstants::maxNumComputeShaders] = {};
-		ShaderBindingHandle gfxBindings[XPlatConstants::maxNumGfxShaders] = {};
+		ShaderBindingHandle csBindings[CoreConstants::maxNumComputeShaders] = {};
+		ShaderBindingHandle gfxBindings[CoreConstants::maxNumGfxShaders] = {};
 
 		for (uint32_t csID = 0; csID < numComputeShaders; csID++)
 		{
@@ -447,7 +447,7 @@ public:
 				{
 					for (uint32_t handleID = 0; handleID < stageHandleCounts[i]; handleID++)
 					{
-						const BindingHandle handle = perStageBindingHandles[i * XPlatConstants::maxResourcesPerPipeline + handleID];
+						const BindingHandle handle = perStageBindingHandles[i * CoreConstants::maxResourcesPerPipeline + handleID];
 
 						if (copy.source.resourceID == handle.uniqueRequestID && copy.source.variant == handle.variant)
 						{
@@ -464,7 +464,7 @@ public:
 
 					for (uint32_t handleID = 0; handleID < stageHandleCounts[i]; handleID++)
 					{
-						const BindingHandle handle = perStageBindingHandles[i * XPlatConstants::maxResourcesPerPipeline + handleID];
+						const BindingHandle handle = perStageBindingHandles[i * CoreConstants::maxResourcesPerPipeline + handleID];
 
 						if (copy.source.resourceID == handle.uniqueRequestID && copy.source.variant == handle.variant)
 						{
@@ -563,16 +563,16 @@ public:
 			ResourceViews current;
 		};
 
-		constexpr uint32_t maxTracked = XPlatConstants::maxResourcesPerPipeline * numStages;
+		constexpr uint32_t maxTracked = CoreConstants::maxResourcesPerPipeline * numStages;
 		TrackedTexture tracked[maxTracked] = {};
 		uint32_t numTracked = 0;
 
 		for (uint32_t stage = 0; stage < numStages; stage++)
 		{
-			DXWrapper::PassAccess accesses[XPlatConstants::maxResourcesPerPipeline] = {};
+			DXWrapper::PassAccess accesses[CoreConstants::maxResourcesPerPipeline] = {};
 			const uint32_t numAccesses = pipes[stage].CollectTextureAccesses(accesses);
 
-			DXWrapper::PassTransition entry[XPlatConstants::maxResourcesPerPipeline] = {};
+			DXWrapper::PassTransition entry[CoreConstants::maxResourcesPerPipeline] = {};
 			uint32_t numEntry = 0;
 
 			for (uint32_t i = 0; i < numAccesses; i++)
@@ -618,13 +618,13 @@ public:
 		}
 
 		// Return everything to its home state at the end of the last pass
-		DXWrapper::PassTransition exit[XPlatConstants::maxResourcesPerPipeline] = {};
+		DXWrapper::PassTransition exit[CoreConstants::maxResourcesPerPipeline] = {};
 		uint32_t numExit = 0;
 		for (uint32_t i = 0; i < numTracked; i++)
 		{
 			if (!DXWrapper::ViewsShareState(tracked[i].current, tracked[i].home))
 			{
-				assert(numExit < XPlatConstants::maxResourcesPerPipeline);
+				assert(numExit < CoreConstants::maxResourcesPerPipeline);
 				exit[numExit] = { tracked[i].resrcNdx, tracked[i].current, tracked[i].home };
 				numExit++;
 			}
@@ -847,7 +847,7 @@ private:
 	// Each list has its own allocator and is only reset here, so the caller must make sure the GPU isn't using them (Rebake does)
 	void Bake()
 	{
-		for (uint32_t v = 0; v < XPlatConstants::numFramesInFlight; v++)
+		for (uint32_t v = 0; v < CoreConstants::numFramesInFlight; v++)
 		{
 			const DXWrapper::DataHandle<D3D_CMD_LIST> cmdList = frameCmdLists[v];
 			DXWrapper::ResetCmdList(cmdList);

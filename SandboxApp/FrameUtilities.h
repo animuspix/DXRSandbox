@@ -53,8 +53,8 @@ namespace frameTypes
 		template<bool persistent>
 		struct BindingRequestBuffer
 		{
-			static constexpr uint32_t maxRequests = persistent ? XPlatConstants::maxResourcesPerPipeline :
-				XPlatConstants::maxResourcesPerPipeline * XPlatConstants::maxNumPipelines;
+			static constexpr uint32_t maxRequests = persistent ? CoreConstants::maxResourcesPerPipeline :
+				CoreConstants::maxResourcesPerPipeline * CoreConstants::maxNumPipelines;
 
 			template<ResourceViews variant>
 			struct RequestBufferTyped
@@ -63,12 +63,12 @@ namespace frameTypes
 				uint32_t		 gpuKeys[maxRequests] = {};
 
 			private:
-				static constexpr uint32_t numCounters = persistent ? 1 : XPlatConstants::maxNumPipelines;
+				static constexpr uint32_t numCounters = persistent ? 1 : CoreConstants::maxNumPipelines;
 				uint32_t counters[numCounters] = {};
 
 				const uint32_t GetRequestLookup(uint32_t stage, uint32_t counter) const
 				{
-					return XPlatConstants::maxResourcesPerPipeline * stage + counter;
+					return CoreConstants::maxResourcesPerPipeline * stage + counter;
 				}
 
 			public:

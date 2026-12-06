@@ -33,17 +33,17 @@ struct PipelineObjectBundle
 	ResourceView cbuffer;
 	bool cbufferRegistered = false;
 
-	ResourceView structbuffers[XPlatConstants::maxResourcesPerPipeline];
+	ResourceView structbuffers[CoreConstants::maxResourcesPerPipeline];
 	uint32_t numStructBuffers = 0;
 
-	ResourceView texturesReadOnly[XPlatConstants::maxResourcesPerPipeline];
+	ResourceView texturesReadOnly[CoreConstants::maxResourcesPerPipeline];
 	uint32_t numTexturesReadOnly = 0;
 
-	ResourceView texturesRW[XPlatConstants::maxResourcesPerPipeline];
+	ResourceView texturesRW[CoreConstants::maxResourcesPerPipeline];
 	uint32_t numTexturesRW = 0;
 
 private:
-	DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS dynamicResourceBindingOrder[XPlatConstants::maxResourcesPerPipeline];
+	DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS dynamicResourceBindingOrder[CoreConstants::maxResourcesPerPipeline];
 public:
 	void CopyBindingOrder(DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS* dest) { memcpy(dest, dynamicResourceBindingOrder, sizeof(dynamicResourceBindingOrder)); }
 	void UpdateBindingOrder(DXWrapper::ResourceBindList::DYNAMICALLY_ORDERED_BINDINGS bindType)
@@ -66,7 +66,7 @@ public:
 	uint32_t asBindingIndex;
 	bool asRegistered = false;
 
-	ResourceView renderTargets[XPlatConstants::maxNumRenderTargetsPerPipeline()];
+	ResourceView renderTargets[CoreConstants::maxNumRenderTargetsPerPipeline()];
 	uint32_t numRenderTargets = 0;
 
 	// Pass-local resources (not shareable): depth-stencil, vertex/index buffers and acceleration structures carry per-pipeline
@@ -78,21 +78,21 @@ public:
 	// so there's no easy way to cache their descriptors while also generating them just-in-time (like we do in DXWrapper::ResolveDescriptors for generic resource descriptors)
 	// No need to provide a public/surface interface creating these - we already have registry functions, we just need to hook those up generating the views behind
 	// the scenes
-	DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> renderTargetViews[XPlatConstants::maxNumRenderTargetsPerPipeline()];
+	DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> renderTargetViews[CoreConstants::maxNumRenderTargetsPerPipeline()];
 	DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> depthStencilView;
 	DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> vbufferView;
 	DXWrapper::DataHandle<D3D_DESCRIPTOR_HANDLE> ibufferView;
 
 	// Work items to process in the pipeline
-	Shader<SHADER_TYPES::COMPUTE> computeShaders[XPlatConstants::maxNumComputeShaders];
-	uvec3 csDispatchAxes[XPlatConstants::maxNumComputeShaders];
+	Shader<SHADER_TYPES::COMPUTE> computeShaders[CoreConstants::maxNumComputeShaders];
+	uvec3 csDispatchAxes[CoreConstants::maxNumComputeShaders];
 	uint32_t numComputeShaders = 0;
 
-	Shader<SHADER_TYPES::GRAPHICS> gfxShaders[XPlatConstants::maxNumGfxShaders];
-	DXWrapper::RasterBindlist rasterBindingGroups[XPlatConstants::maxNumGfxShaders];
+	Shader<SHADER_TYPES::GRAPHICS> gfxShaders[CoreConstants::maxNumGfxShaders];
+	DXWrapper::RasterBindlist rasterBindingGroups[CoreConstants::maxNumGfxShaders];
 	uint32_t numGfxShaders = 0;
 
-	Shader<SHADER_TYPES::RAYTRACING> raytracingShaders[XPlatConstants::maxNumRaytracingShaders];
+	Shader<SHADER_TYPES::RAYTRACING> raytracingShaders[CoreConstants::maxNumRaytracingShaders];
 	uint32_t numRaytracingShaders = 0;
 };
 
@@ -107,7 +107,7 @@ void Pipeline::init(uint32_t _frameID)
 	// Allocate pipeline data just once, on setting up the first pipeline
 	if (id == 0)
 	{
-		pipelineData = CPUMemory::AllocateArray<PipelineObjectBundle>(XPlatConstants::maxNumPipelines);
+		pipelineData = CPUMemory::AllocateArray<PipelineObjectBundle>(CoreConstants::maxNumPipelines);
 	}
 
 	PipelineObjectBundle& currentPipelineBundle = pipelineData[id];
@@ -313,7 +313,7 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterTextureSamplea
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterRenderTarget(GPUResource<ResourceViews::TEXTURE_RENDER_TARGET>::resrc_desc desc, GPUResrcPermSetTextures accessSettings)
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
-	assert(currBundle.numRenderTargets < XPlatConstants::maxNumRenderTargetsPerPipeline());
+	assert(currBundle.numRenderTargets < CoreConstants::maxNumRenderTargetsPerPipeline());
 
 	currBundle.renderTargets[currBundle.numRenderTargets] = CreateResourceView<ResourceViews::TEXTURE_RENDER_TARGET>(desc, accessSettings, id);
 	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numRenderTargets, ResourceViews::TEXTURE_RENDER_TARGET, id);
@@ -426,7 +426,7 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterTextureDirectW
 PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> Pipeline::RegisterRenderTarget(PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC> sharedRenderTargetHandle)
 {
 	PipelineObjectBundle& currBundle = pipelineData[id];
-	assert(currBundle.numRenderTargets < XPlatConstants::maxNumRenderTargetsPerPipeline());
+	assert(currBundle.numRenderTargets < CoreConstants::maxNumRenderTargetsPerPipeline());
 
 	currBundle.renderTargets[currBundle.numRenderTargets] = ShareResourceView(sharedRenderTargetHandle, ResourceViews::TEXTURE_RENDER_TARGET, id);
 	auto handle = PipelineObjectHandle<PIPELINE_OBJ_TYPES::RESRC>(currBundle.numRenderTargets, ResourceViews::TEXTURE_RENDER_TARGET, id);
@@ -553,7 +553,7 @@ uint32_t Pipeline::CollectTextureAccesses(DXWrapper::PassAccess* out) const
 		out[count++] = { currBundle.depthStencilTex.GetResrcHandle().index, ResourceViews::TEXTURE_DEPTH_STENCIL };
 	}
 
-	assert(count <= XPlatConstants::maxResourcesPerPipeline);
+	assert(count <= CoreConstants::maxResourcesPerPipeline);
 	return count;
 }
 
@@ -638,8 +638,8 @@ PipelineObjectHandle<PIPELINE_OBJ_TYPES::SHADER> Pipeline::RegisterGraphicsShade
 	desc.descriptors = rootSig;
 
 	// Resolve output-merger/raster bindings
-	uint32_t supportedRenderTargets = std::min(currBundle.numRenderTargets, XPlatConstants::maxNumRenderTargetsPerPipeline());
-	DXWrapper::DataHandle<D3D_TEXTURE> pipelineRenderTargets[XPlatConstants::maxNumRenderTargetsPerPipeline()];
+	uint32_t supportedRenderTargets = std::min(currBundle.numRenderTargets, CoreConstants::maxNumRenderTargetsPerPipeline());
+	DXWrapper::DataHandle<D3D_TEXTURE> pipelineRenderTargets[CoreConstants::maxNumRenderTargetsPerPipeline()];
 	for (uint32_t i = 0; i < supportedRenderTargets; i++)
 	{
 		pipelineRenderTargets[i] = MakeHandle<D3D_TEXTURE>(currBundle.renderTargets[i].resrcNdx);
@@ -766,7 +766,7 @@ void Pipeline::PipelineEvent::IssueToCmdList(DXWrapper::DataHandle<D3D_CMD_LIST>
 
 void Pipeline::RecordPass(DXWrapper::DataHandle<D3D_CMD_LIST> frameCmdList, uint32_t* rootConstants, uint32_t numConstants)
 {
-	assert(numConstants <= XPlatConstants::maxNumRootConstants);
+	assert(numConstants <= CoreConstants::maxNumRootConstants);
 
 	// Each pass binds its own root constants, so re-bind on the first compute/graphics event of every pass
 	gfxSigBound = false;

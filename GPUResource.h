@@ -81,28 +81,30 @@ struct GPUResource
 			this->resrcName = name;
 		}
 	};
+
 	struct resrc_desc_texture_fmt : public resrc_descs_shared
 	{
 		using fmtType = typename std::conditional<variant == ResourceViews::TEXTURE_DEPTH_STENCIL, StandardDepthStencilFormats, StandardResrcFmts>::type;
 		fmtType fmt;
 		RasterSettings::MSAASettings msaa;
 	};
+
 	struct resrc_desc_vbuffer_fmt : public resrc_descs_shared
 	{
-		StandardResrcFmts eltFmts[XPlatConstants::maxVBufferStride / XPlatConstants::eltSizeInBytes];
-		VertexEltSemantics eltSemantics[XPlatConstants::maxVBufferStride / XPlatConstants::eltSizeInBytes];
+		StandardResrcFmts eltFmts[CoreConstants::maxVBufferStride / CoreConstants::eltSizeInBytes];
+		VertexEltSemantics eltSemantics[CoreConstants::maxVBufferStride / CoreConstants::eltSizeInBytes];
 		uint32_t numEltsPerVert;
 
 		template<typename v>
-		void init(StandardResrcFmts _eltFmts[sizeof(v) / XPlatConstants::eltSizeInBytes],
-			VertexEltSemantics _eltSemantics[sizeof(v) / XPlatConstants::eltSizeInBytes],
+		void init(StandardResrcFmts _eltFmts[sizeof(v) / CoreConstants::eltSizeInBytes],
+			VertexEltSemantics _eltSemantics[sizeof(v) / CoreConstants::eltSizeInBytes],
 			CPUMemory::ByteSpan _srcData,
 			uint32_t numVerts,
 			LPCWSTR name) // Semantic formats are expected to increase from the first to the last vertex element (so no POSITION4 then POSITION0 or w/e)
 		{
 			this->stride = sizeof(v);
 
-			numEltsPerVert = sizeof(v) / XPlatConstants::eltSizeInBytes;
+			numEltsPerVert = sizeof(v) / CoreConstants::eltSizeInBytes;
 			memcpy(eltFmts, _eltFmts, numEltsPerVert * sizeof(StandardResrcFmts));
 			memcpy(eltSemantics, _eltSemantics, numEltsPerVert * sizeof(VertexEltSemantics));
 
@@ -111,15 +113,20 @@ struct GPUResource
 			this->resrcName = name;
 		}
 	};
+
 	struct resrc_desc_ibuffer_fmt : public resrc_descs_shared
 	{
 		StandardIBufferFmts fmt;
 	};
-	struct resrc_desc_accelStruct_fmt : public resrc_descs_shared
+
+	struct resrc_desc_as_fmt : public resrc_descs_shared
 	{
-		DXWrapper::DataHandle<D3D_VBUFFER> src_vbuf;
-		DXWrapper::DataHandle<D3D_IBUFFER>* src_ibuf;
-		XPlatUtils::AccelStructConfig config;
+		CPUMemory::ArrayAllocHandle<CoreUtils::BLASInstanceData> src_instances;
+	};
+
+	struct resrc_desc_blas_fmt : public resrc_descs_shared
+	{
+		CoreUtils::BLASDesc desc;
 	};
 
 	// The type of description associated with a specific resource
@@ -129,8 +136,11 @@ struct GPUResource
 	static constexpr bool depthStencil = traits::isDepthStencil;
 	static constexpr bool ibuffer = traits::isIBuffer;
 	static constexpr bool vbuffer = traits::isVBuffer;
+	static constexpr bool tlas = traits::isTLAS;
+	static constexpr bool blas = traits::isBLAS;
 
-	using vbufferSelector = typename std::conditional<vbuffer, resrc_desc_vbuffer_fmt, resrc_desc_accelStruct_fmt>::type;
+	using blasSelector = typename std::conditional<blas, resrc_desc_blas_fmt, resrc_desc_as_fmt>::type;
+	using vbufferSelector = typename std::conditional<vbuffer, resrc_desc_vbuffer_fmt, blasSelector>::type;
 	using ibufferSelector = typename std::conditional<ibuffer, resrc_desc_ibuffer_fmt, vbufferSelector>::type;
 	using textureSelector = typename std::conditional<texture, resrc_desc_texture_fmt, ibufferSelector>::type;
 	using resrc_desc = typename std::conditional<typedBuffer, resrc_desc_custom_fmt, textureSelector>::type;
@@ -199,25 +209,23 @@ private:
 		}
 	};
 
-	struct AccelStructGenerator
+	struct TLASGenerator
 	{
-		void operator()(resrc_desc_accelStruct_fmt desc, std::pair<DXWrapper::DataHandle<D3D_ACCELSTRUCT_BLAS>, DXWrapper::DataHandle<D3D_ACCELSTRUCT_TLAS>>* accelStruct_out, AccessPermissions accessSettings, uint32_t pipelineID)
+		void operator()(resrc_desc_as_fmt desc, DXWrapper::DataHandle<D3D_ACCELSTRUCT_TLAS>* tlas_out, AccessPermissions accessSettings, uint32_t pipelineID)
 		{
-			DXWrapper::GenerateAccelStructForGeometry(desc.src_vbuf, desc.src_ibuf, &accelStruct_out->first, &accelStruct_out->second, accessSettings, desc.config, pipelineID);
+			DXWrapper::GenerateTLAS_FromInstances(desc.src_instances, tlas_out, accessSettings, desc.config, pipelineID);
 
-			// Resolve specific tlas/blas names; assume our resource names are much shorter than 64 chars, hopefully they are...^_^'
-			wchar_t blasName[64] = {};
+			// Resolve specific tlas names; assume our resource names are much shorter than 64 chars, hopefully they are...^_^'
 			wchar_t tlasName[64] = {};
-			wsprintf(blasName, L"%s_blas", desc.resrcName);
 			wsprintf(tlasName, L"%s_tlas", desc.resrcName);
 
-			// Name blas/tlas resources
-			DXWrapper::NameResource(accelStruct_out->first, blasName);
-			DXWrapper::NameResource(accelStruct_out->second, tlasName);
+			// Name the tlas resource
+			DXWrapper::NameResource(*tlas_out, tlasName);
 		}
 	};
 
-	using vbufferGen = typename std::conditional<vbuffer, VBufferGenerator, AccelStructGenerator>::type;
+	using blasGen = typename std::conditional<blas, BLASGenerator, TLASGenerator>::type;
+	using vbufferGen = typename std::conditional<vbuffer, VBufferGenerator, blasGen>::type;
 	using ibufferGen = typename std::conditional<ibuffer, IBufferGenerator, vbufferGen>::type;
 	using stdTextureGen = typename std::conditional<stdTexture, StdTextureGenerator, ibufferGen>::type;
 	using depthTextureGen = typename std::conditional<depthStencil, DepthTextureGenerator, stdTextureGen>::type;
@@ -225,7 +233,7 @@ private:
 
 	static constexpr D3D_OBJ_FMT d3dClassicResrcFinder()
 	{
-		return traits::isAccelStruct ? D3D_TEXTURE : traits::handleFormat; // Accel structures use a BLAS/TLAS pair instead (see resrc_ty); D3D_TEXTURE keeps the unused generator signature valid
+		return traits::isAccelStruct ? D3D_TEXTURE : traits::handleFormat;
 	}
 
 public:
@@ -251,7 +259,7 @@ public:
 
 private:
 	resrc_desc desc; // Resource summary (element type, stride, width/height, etc)
-	using resrc_ty = typename std::conditional<variant != ResourceViews::RT_ACCEL_STRUCTURE,
+	using resrc_ty = typename std::conditional<variant != ResourceViews::RT_SCENE_ACCEL_STRUCTURE,
 		DXWrapper::DataHandle<d3dClassicResrcFinder()>,
 		std::pair<DXWrapper::DataHandle<D3D_ACCELSTRUCT_BLAS>, DXWrapper::DataHandle<D3D_ACCELSTRUCT_TLAS>>>::type;
 
@@ -260,11 +268,64 @@ private:
 	AccessPermissions gpuAccessSettings;
 };
 
-namespace XPlatUtils
+namespace CoreUtils
 {
 	struct BakedGeoBuffers
 	{
 		GPUResource<ResourceViews::VBUFFER>::resrc_desc_vbuffer_fmt vbufferDesc;
 		GPUResource<ResourceViews::IBUFFER>::resrc_desc_ibuffer_fmt ibufferDesc;
+	};
+
+	struct BLASDesc
+	{
+		DXWrapper::DataHandle<D3D_VBUFFER> vBuffer;
+		DXWrapper::DataHandle<D3D_IBUFFER> iBuffer;
+		BLASConfig config;
+	};
+
+	// An array of these (i.e. an array of BLAS instances) is used to build the TLAS for a scene
+	struct BLASInstanceData
+	{
+		BLASDesc blasHandle; // Handle to the bottom-level AS to instance
+
+		// Per-instance transforms
+		// Converted to a 3x4 matrix for the TLAS within the platform API wrapper
+		Transform transform = {};
+
+		// Instance ID for the shader (see: https://docs.microsoft.com/en-us/windows/win32/direct3d12/ray-generation-shader)
+		// Developer key for instance data lookups, not used by D3D itself
+		uint32_t instanceID = 0;
+
+		// Taken by the ray-gen shader; 0xff = all rays hit this instance 
+		// (see: https://docs.microsoft.com/en-us/windows/win32/direct3d12/ray-generation-shader)
+		uint32_t instanceMask = 0xff;
+
+		// Index into the pipeline's hit-group table for this instance 
+		// (see: https://docs.microsoft.com/en-us/windows/win32/direct3d12/ray-generation-shader)
+		// Hit-group tables are a subset of shader-tables generally, containing any-hit, closest-hit, and intersection records
+		// The hit-group index is used to select which shaders are invoked when a ray intersects this instance's geometry
+		// E.g., a wireframe fence might use any-hit for cutout shading, while a solid wall might use closest-hit, while
+		// both shaders are declared on the same pipeline and the ray masking happens during raygen
+		// (see: https://docs.microsoft.com/en-us/windows/win32/direct3d12/ray-generation-shader)
+		//
+		// Default to 0; DXRS only defines closest-hit shaders for now, so all instances can share the same hit-group table
+		uint32_t hitGroupIndex = 0;
+
+		enum class OPACITY
+		{
+			ASSUME_OPAQUE,
+			ASSUME_NON_OPAQUE,
+			FROM_GEOMETRY // Use the geometry's own opacity settings (see: https://docs.microsoft.com/en-us/windows/win32/direct3d12/ray-generation-shader)
+		};
+
+		enum class DEBUG
+		{
+			CULLING_DISABLED = 1 << 0, // Disable backface culling for this instance (see: https://docs.microsoft.com/en-us/windows/win32/direct3d12/ray-generation-shader)
+			ASSUME_CCW = 1 << 1, // Treat triangles in the BLAS as front-facing if their vertices are counter-clockwise (see: https://docs.microsoft.com/en-us/windows/win32/direct3d12/ray-generation-shader)
+			NONE = 0
+		};
+
+		OPACITY opacityFlags = OPACITY::FROM_GEOMETRY;
+		DEBUG debugFlags = DEBUG::NONE;
 	};
 }

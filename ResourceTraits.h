@@ -22,7 +22,7 @@ struct ResourceTraits
 		view == ResourceViews::TEXTURE_RENDER_TARGET || isDepthStencil;
 	static constexpr bool isStdTexture = isTexture && !isDepthStencil; // Textures created through DXWrapper::GenerateStandardTexture
 
-	static constexpr bool isAccelStruct = view == ResourceViews::RT_ACCEL_STRUCTURE;
+	static constexpr bool isAS = view == ResourceViews::RT_SCENE_ACCEL_STRUCTURE;
 
 	// Only textures can be shared across passes under a different view (e.g. written as a UAV, then sampled);
 	// everything else must be shared under the view it was created with
@@ -35,11 +35,11 @@ struct ResourceTraits
 	using PermissionFlags = std::conditional_t<isTexture, GPU_RESRC_ACCESS_PERMISSIONS_TEXTURES, GPU_RESRC_ACCESS_PERMISSIONS_GENERIC>;
 	using Permissions = std::conditional_t<isTexture, GPUResrcPermSetTextures, GPUResrcPermSetGeneric>;
 
-	// The DXWrapper handle type behind the view (acceleration structures carry a BLAS + TLAS pair instead, see GPUResource)
+	// The DXWrapper handle type behind the view
 	static constexpr D3D_OBJ_FMT handleFormat = isVBuffer ? D3D_VBUFFER :
 		isIBuffer ? D3D_IBUFFER :
 		isStructBuffer ? D3D_STRUCTBUFFER :
 		isCBuffer ? D3D_CBUFFER :
-		isAccelStruct ? D3D_ACCELSTRUCT_TLAS :
+		isAS ? D3D_ACCELSTRUCT_TLAS :
 		D3D_TEXTURE;
 };
