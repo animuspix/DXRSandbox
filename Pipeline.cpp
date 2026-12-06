@@ -793,4 +793,7 @@ void Pipeline::RecordPass(DXWrapper::DataHandle<D3D_CMD_LIST> frameCmdList, uint
 
 	// Last pass in the frame: return textures to their home states, so the next frame starts from a known state
 	DXWrapper::InsertTransitions(frameCmdList, exitTransitions, numExitTransitions);
+
+	// If this pass drew to the back-buffer, hand it back for presentation
+	DXWrapper::ReturnBackBufferForPresent(frameCmdList, static_cast<uint8_t>(id));
 }

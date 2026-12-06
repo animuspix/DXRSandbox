@@ -424,7 +424,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 	computeResourceKeys.numActiveConstants[COMPUTE_LT] = sizeof(ltBindings) / sizeof(uint32_t);
 	computeResourceKeys.numActiveConstants[COMPUTE_BLIT] = sizeof(presentBindings) / sizeof(uint32_t);
 
-	// Hand each pass its root constants; the frame's command list is recorded each frame in Submit()
+	// Hand each pass its root constants, and bake the frame's command lists (one per frame version)
 	compute_frame.SetPassConstants(computeResourceKeys);
 
 	// Hybrid
@@ -442,7 +442,7 @@ void Render::Init(HWND hwnd, RENDER_MODE mode, XPlatUtils::BakedGeoBuffers& scen
 	//																																								 // Could also do russian-roulette inside our raygen stage...got some notes in the ray library about that now
 	//shader_table_frame.pipes[0].BakeCmdList();
 
-	// Memory clean-up: prngState, bvhAS and tribufferMemory are scratch, released when [scratch] ends
+	// Memory clean-up: prngState, bvhAS and tribufferMemory are scratch, released when Init returns
 }
 
 void Render::UpdateFrameConstants(CPUMemory::SingleAllocHandle<FrameConstants> frameConstants)

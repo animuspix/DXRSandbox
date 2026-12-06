@@ -14,7 +14,8 @@ namespace XPlatConstants
 	static constexpr uint32_t maxNumRaytracingShaders = 32; // Random arbitrary number, could be anything
 	static constexpr uint32_t maxNumComputeShaders = 32; // Random arbitrary number, could be anything
 	static constexpr uint32_t numBackBuffers = 2;
-	static constexpr uint32_t numFramesInFlight = 2; // How many frames the CPU can record ahead of the GPU; CPU-written data (cbuffers, staging, allocators) is versioned this many times. Independent of numBackBuffers
+	static constexpr uint32_t numFramesInFlight = numBackBuffers; // How many frames the CPU can record ahead of the GPU; CPU-written data (cbuffers, staging, descriptor heaps) is versioned this many times.
+	// Tied to numBackBuffers so each frame version always draws to the same back-buffer, which lets every version's command list be baked once (see Frame::Bake)
 	static constexpr uint32_t maxNumRootConstants = maxResourcesPerPipeline;
 	static constexpr uint32_t maxNumRenderTargetsPerPipeline() // Additional render-targets beyond this can be bound as read/write textures
 	{

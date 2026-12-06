@@ -273,8 +273,10 @@ public:
 	// No source data since vbuffer/ibuffer have been allocated already
 	static void GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandle, DataHandle<D3D_IBUFFER>* ibufHandle, DataHandle<D3D_ACCELSTRUCT_BLAS>* blasOut, DataHandle<D3D_ACCELSTRUCT_TLAS>* tlasOut, GPUResrcPermSetGeneric accessSettings, XPlatUtils::AccelStructConfig asConfig, uint32_t pipelineID);
 
-	// Create command-lists to allow work-submission outside the core DX interface
-	static DataHandle<D3D_CMD_LIST> CreateCmdList(wchar_t* label);
+	// Create a command list for work-submission outside the core DX interface. Lists are baked: recorded once for [frameVersion], then
+	// replayed (IssueWork) on every frame that uses that version. Recording binds that version's descriptor heap and, for passes drawing
+	// to the screen, its back-buffer
+	static DataHandle<D3D_CMD_LIST> CreateCmdList(wchar_t* label, uint32_t frameVersion);
 
 	// Set root signature & descriptors for the given pipeline
 	static void BindComputeResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle<D3D_ROOTSIG> rootSig, uint8_t pipelineID, uint32_t* rootConstants, uint32_t numRootConstants);
@@ -289,10 +291,19 @@ public:
 	// Close a command-list populated with SubmitComputeExec, BindDescriptorHeaps, etc
 	static void CloseCmdList(DataHandle<D3D_CMD_LIST> cmds);
 
-	// Reset a command-list populated with SubmitComputeExec, BindDescriptorHeaps, etc
+	// Reopen a baked command-list for re-recording; the GPU must be done with it (WaitForIdle)
 	static void ResetCmdList(DataHandle<D3D_CMD_LIST> cmds);
 
-	// Send a single cmd-list to the gpu (after any pending background work)
+	// Record the back-buffer's return to PRESENT, if [pipelineID] draws to it; call at the end of that pipeline's pass
+	static void ReturnBackBufferForPresent(DataHandle<D3D_CMD_LIST> cmds, uint8_t pipelineID);
+
+	// The frame version being recorded/submitted this frame (cycles through XPlatConstants::numFramesInFlight)
+	static uint32_t CurrentFrameVersion();
+
+	// Block until the GPU has finished all submitted work (e.g. before re-baking command lists)
+	static void WaitForIdle();
+
+	// Send a single baked cmd-list to the gpu (after any pending background work); it must have been baked for the current frame version
 	// [issueSynchronous] is unused; work on one queue already runs in submission order
 	static void IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, uint8_t pipelineID);
 

@@ -188,8 +188,11 @@ uint32_t numInputLayouts = 0;
 D3D12_PRIMITIVE_TOPOLOGY gfx_topologies[XPlatConstants::maxNumPipelines * XPlatConstants::maxNumGfxShaders] = {};
 
 // Command-lists
-// Command lists themselves aren't versioned (a list can be reset as soon as it's been submitted); their allocators are, see FrameVersion
-ComPtr<ID3D12GraphicsCommandList> cmdLists[XPlatConstants::maxNumPipelines]; // Need to implement work submission (+ gpu memory management) interfaces
+// Client command lists are baked: recorded once for one frame version, then replayed every frame that uses that version.
+// Each has its own allocator, which is only reset when the list is re-baked (see ResetCmdList)
+ComPtr<ID3D12GraphicsCommandList> cmdLists[XPlatConstants::maxNumPipelines];
+ComPtr<ID3D12CommandAllocator> cmdAllocators[XPlatConstants::maxNumPipelines];
+uint32_t cmdListVersions[XPlatConstants::maxNumPipelines] = {}; // The frame version (and so back-buffer + descriptor heap) each list records for
 bool cmdListsOpen[XPlatConstants::maxNumPipelines];
 
 uint32_t numCmdLists = 0;
@@ -256,6 +259,15 @@ D3D12_DEPTH_STENCILOP_DESC nullStencil;
 // Background command-list; used for resource marshalling & other tasks we want to resolve before each frame executes without intruding on the user-facing
 // frame graph. Its allocator is per frame version (see FrameVersion)
 ComPtr<ID3D12GraphicsCommandList4> bgCmdList;
+
+// The background list only carries one-off work (uploads, first-use clears, readbacks, AS builds), and is only submitted when
+// something has been recorded on it. Record through BgList() so that's tracked
+static bool bgCmdListUsed = false;
+static ID3D12GraphicsCommandList4* BgList()
+{
+	bgCmdListUsed = true;
+	return bgCmdList.Get();
+}
 
 constexpr uint32_t maxTmpResources = XPlatConstants::maxResourcesPerPipeline * XPlatConstants::maxNumPipelines;
 
@@ -359,7 +371,6 @@ struct FrameVersion
 	uint64_t fenceValue = 0; // Signalled after the last frame that used this version; 0 if it hasn't been used yet
 
 	ComPtr<ID3D12CommandAllocator> bgCmdAlloc;
-	ComPtr<ID3D12CommandAllocator> cmdAllocators[XPlatConstants::maxNumPipelines]; // One per command list (see CreateCmdList)
 
 	ComPtr<ID3D12Heap> stagingHeap; // Upload-type heap for staging buffers that copy data into GPU-only resources
 	uint64_t stagingOffset = 0;
@@ -684,6 +695,7 @@ void DXWrapper::Deinit()
 
 		// Release external work submission interfaces
 		cmdLists[i].Reset();
+		cmdAllocators[i].Reset();
 	}
 
 	// Release background work submission interfaces
@@ -704,10 +716,6 @@ void DXWrapper::Deinit()
 		}
 		version.numReadbacks = 0;
 
-		for (ComPtr<ID3D12CommandAllocator>& alloc : version.cmdAllocators)
-		{
-			alloc.Reset();
-		}
 		version.bgCmdAlloc.Reset();
 		version.stagingHeap.Reset();
 		version.readbackHeap.Reset();
@@ -1426,12 +1434,12 @@ static bool RecordReadbacks(FrameVersion& version)
 		barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 		barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
 	}
-	bgCmdList->ResourceBarrier(version.numReadbacks, barriers);
+	BgList()->ResourceBarrier(version.numReadbacks, barriers);
 
 	for (uint32_t i = 0; i < version.numReadbacks; i++)
 	{
 		const BufferReadbackEvent& event = version.readbacks[i];
-		bgCmdList->CopyBufferRegion(event.stagingResrc.Get(), 0, resources[event.srcResrcNdx].resrc.Get(), 0, event.numBytes);
+		BgList()->CopyBufferRegion(event.stagingResrc.Get(), 0, resources[event.srcResrcNdx].resrc.Get(), 0, event.numBytes);
 	}
 
 	for (uint32_t i = 0; i < version.numReadbacks; i++)
@@ -1439,7 +1447,7 @@ static bool RecordReadbacks(FrameVersion& version)
 		barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
 		barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	}
-	bgCmdList->ResourceBarrier(version.numReadbacks, barriers);
+	BgList()->ResourceBarrier(version.numReadbacks, barriers);
 
 	return true;
 }
@@ -2622,15 +2630,15 @@ void DXWrapper::GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandl
 	tlasBuildDesc.DestAccelerationStructureData = resources[tlasNdx].resrc->GetGPUVirtualAddress();
 
 	// Fire-off [::BuildRayTracingAccelerationStructure] calls on the background cmd-list with the descriptions we filled-out before
-	bgCmdList->BuildRaytracingAccelerationStructure(&blasBuildDesc, 0, nullptr);
+	BgList()->BuildRaytracingAccelerationStructure(&blasBuildDesc, 0, nullptr);
 
 	// Not sure how important this barrier is
 	D3D12_RESOURCE_BARRIER uavBarrier = {};
 	uavBarrier.UAV.pResource = resources[tlasNdx].resrc.Get();
-	bgCmdList->ResourceBarrier(1, &uavBarrier);
+	BgList()->ResourceBarrier(1, &uavBarrier);
 
 	// Passed our bottom-level set-up, resolve the top-level AS now
-	bgCmdList->BuildRaytracingAccelerationStructure(&tlasBuildDesc, 0, nullptr);
+	BgList()->BuildRaytracingAccelerationStructure(&tlasBuildDesc, 0, nullptr);
 
 	// Export handles
 	blasOut->index = blasNdx;
@@ -2638,18 +2646,18 @@ void DXWrapper::GenerateAccelStructForGeometry(DataHandle<D3D_VBUFFER> vbufHandl
 	numResources[pipelineID] = tlasNdx + 1;
 }
 
-DXWrapper::DataHandle<D3D_CMD_LIST> DXWrapper::CreateCmdList(wchar_t* label)
+DXWrapper::DataHandle<D3D_CMD_LIST> DXWrapper::CreateCmdList(wchar_t* label, uint32_t frameVersion)
 {
+	assert(frameVersion < XPlatConstants::numFramesInFlight);
+
 	// Guard against out-of-bounds reads/writes
 	if (numCmdLists < XPlatConstants::maxNumPipelines)
 	{
-		// Create a command list in the next available slot, with one allocator per frame version (see ResetCmdList)
-		for (FrameVersion& version : frameVersions)
-		{
-			device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&version.cmdAllocators[numCmdLists]));
-		}
-		device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frameVersions[currVersion].cmdAllocators[numCmdLists].Get(), nullptr, IID_PPV_ARGS(&cmdLists[numCmdLists]));
+		// Create a command list in the next available slot, with its own allocator (see ResetCmdList)
+		device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocators[numCmdLists]));
+		device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocators[numCmdLists].Get(), nullptr, IID_PPV_ARGS(&cmdLists[numCmdLists]));
 		cmdLists[numCmdLists]->SetName(label); // Created open
+		cmdListVersions[numCmdLists] = frameVersion;
 
 		cmdListsOpen[numCmdLists] = true;
 	}
@@ -2671,31 +2679,33 @@ void DXWrapper::BindComputeResources(DataHandle<D3D_CMD_LIST> pipe_work, DataHan
 
 	// [rootSig] indexes the frame's descriptor domain; the heap must be set before the root signature for directly-indexed heaps
 	const FrameDescriptorDomain& domain = frameDescriptorDomains[rootSig.index];
-	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heaps[currVersion].Get() };
+	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heaps[cmdListVersions[pipe_work.index]].Get() };
 	cmdList->SetDescriptorHeaps(1, _descriptorHeaps);
 	cmdList->SetComputeRootSignature(domain.rootSig.Get());
 	cmdList->SetComputeRoot32BitConstants(0, numRootConstants, rootConstants, 0);
 }
 
-bool dirtyBackBuffer = false;
 void DXWrapper::BindGFX_Resources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle<D3D_ROOTSIG> rootSig, uint8_t pipelineID, uint32_t* rootConstants, uint32_t numRootConstants)
 {
 	// Set GFX descriptors (CBV/SRV/UAV) & root signature
 	const ComPtr<ID3D12GraphicsCommandList>& cmdList = cmdLists[pipe_work.index];
 	const FrameDescriptorDomain& domain = frameDescriptorDomains[rootSig.index];
-	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heaps[currVersion].Get() };
+	const uint32_t version = cmdListVersions[pipe_work.index];
+	ID3D12DescriptorHeap* _descriptorHeaps[1] = { domain.heaps[version].Get() };
 	cmdList->SetDescriptorHeaps(1, _descriptorHeaps);
 	cmdList->SetGraphicsRootSignature(domain.rootSig.Get());
 	cmdList->SetGraphicsRoot32BitConstants(0, numRootConstants, rootConstants, 0);
 
-	// If drawing to the backbuffer, transition its resource to RENDER_TARGET before drawing/binding
+	// If drawing to the backbuffer, transition its resource to RENDER_TARGET before drawing/binding.
+	// Frame versions are tied to back-buffers (see XPlatConstants::numFramesInFlight), so this list always draws to the buffer matching its version;
+	// the matching transition back to PRESENT is recorded at the end of the pass (ReturnBackBufferForPresent)
 	const bool backBufferDraw = writesToBackBuffer[pipelineID];
 	if (backBufferDraw)
 	{
 		D3D12_RESOURCE_BARRIER transition;
 		transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 
-		swapChain->GetBuffer(currBackBuffer, IID_PPV_ARGS(&transition.Transition.pResource));
+		swapChain->GetBuffer(version, IID_PPV_ARGS(&transition.Transition.pResource));
 
 		transition.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
 		transition.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -2705,8 +2715,6 @@ void DXWrapper::BindGFX_Resources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle
 
 		cmdList->ResourceBarrier(1, &transition);
 		transition.Transition.pResource->Release(); // GetBuffer AddRefs; the swap chain keeps the buffer alive
-
-		dirtyBackBuffer = true;
 	}
 
 	// Bind render-target views & depth-stencil views to the output-merger stage
@@ -2718,7 +2726,7 @@ void DXWrapper::BindGFX_Resources(DataHandle<D3D_CMD_LIST> pipe_work, DataHandle
 		// We assume for simplicity that presentation/final BBuff draws only render to a single target
 		// Open to changing this in the future, but don't think that restriction should affect content *too* much
 		// (MRT draws can & possibly should be moved to earlier phases in each pipeline)
-		cpuRTV_Ptr.ptr += currBackBuffer * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		cpuRTV_Ptr.ptr += version * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 		cmdList->OMSetRenderTargets(1, &cpuRTV_Ptr, TRUE, &cpuDSV_Ptr);
 	}
 	else
@@ -2755,8 +2763,8 @@ void DXWrapper::CloseCmdList(DataHandle<D3D_CMD_LIST> cmds)
 	cmdListsOpen[cmds.index] = false;
 }
 
-// Records into the current frame version's allocator. Resetting it is safe because the GPU finished the last frame that used
-// this version before the version was reused (PresentLastFrame waits for that); the other version's allocator may still be in flight
+// Re-opens a baked list for re-recording. Baked lists are replayed every frame, so the caller must make sure the GPU is done with
+// them first (see WaitForIdle)
 void DXWrapper::ResetCmdList(DataHandle<D3D_CMD_LIST> cmds)
 {
 	if (cmdListsOpen[cmds.index])
@@ -2764,12 +2772,45 @@ void DXWrapper::ResetCmdList(DataHandle<D3D_CMD_LIST> cmds)
 		cmdLists[cmds.index]->Close(); // We can't reset allocators that open command lists are recording into
 	}
 
-	ID3D12CommandAllocator* alloc = frameVersions[currVersion].cmdAllocators[cmds.index].Get();
+	ID3D12CommandAllocator* alloc = cmdAllocators[cmds.index].Get();
 	HRESULT hr = alloc->Reset();
 	assert(SUCCEEDED(hr));
 	hr = cmdLists[cmds.index]->Reset(alloc, nullptr);
 	assert(SUCCEEDED(hr));
 	cmdListsOpen[cmds.index] = true;
+}
+
+// Last pass that draws to the back-buffer: hand it back to the swap chain, so Present() needs nothing else recorded
+void DXWrapper::ReturnBackBufferForPresent(DataHandle<D3D_CMD_LIST> cmds, uint8_t pipelineID)
+{
+	if (!writesToBackBuffer[pipelineID])
+	{
+		return;
+	}
+
+	D3D12_RESOURCE_BARRIER transition;
+	transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+
+	swapChain->GetBuffer(cmdListVersions[cmds.index], IID_PPV_ARGS(&transition.Transition.pResource));
+
+	transition.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+	transition.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+	transition.Transition.Subresource = 0;
+
+	transition.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+
+	cmdLists[cmds.index]->ResourceBarrier(1, &transition);
+	transition.Transition.pResource->Release(); // GetBuffer AddRefs
+}
+
+uint32_t DXWrapper::CurrentFrameVersion()
+{
+	return currVersion;
+}
+
+void DXWrapper::WaitForIdle()
+{
+	WaitForGPUIdle();
 }
 
 // Record any uploads scheduled since the last submission (resource creation queues them) on the background list
@@ -2778,7 +2819,7 @@ static void RecordPendingUploads()
 	for (uint32_t i = 0; i < numBufferUploadEvents; i++)
 	{
 		BufferUploadEvent& event = bufferUploadEvents[i];
-		bgCmdList->CopyBufferRegion(event.dstResrc.Get(), 0, event.srcResrc.Get(), 0, event.resrcFootprint);
+		BgList()->CopyBufferRegion(event.dstResrc.Get(), 0, event.srcResrc.Get(), 0, event.resrcFootprint);
 
 		// Drop the event's references once the copy is recorded; they used to stay here for the app's lifetime, keeping every
 		// upload staging buffer alive past its frame version (the version's tmpResrcPool owns them until the GPU is done)
@@ -2789,13 +2830,13 @@ static void RecordPendingUploads()
 	for (uint32_t i = 0; i < numTextureUploadEvents; i++)
 	{
 		TextureUploadEvent event = textureUploadEvents[i];
-		bgCmdList->CopyTextureRegion(&event.copyDest, 0, 0, 0, &event.copySrc, &event.srcBox);
+		BgList()->CopyTextureRegion(&event.copyDest, 0, 0, 0, &event.copySrc, &event.srcBox);
 	}
 
 	const uint32_t numUploadBarriers = numBufferUploadEvents + numTextureUploadEvents;
 	if (numUploadBarriers > 0)
 	{
-		bgCmdList->ResourceBarrier(numUploadBarriers, uploadBarriers);
+		BgList()->ResourceBarrier(numUploadBarriers, uploadBarriers);
 	}
 
 	numBufferUploadEvents = 0;
@@ -2829,22 +2870,22 @@ static void ClearUninitializedTargets()
 		barrier.Transition.StateAfter = clearState;
 		if (homeState != clearState)
 		{
-			bgCmdList->ResourceBarrier(1, &barrier);
+			BgList()->ResourceBarrier(1, &barrier);
 		}
 
 		if (view.isDepthStencil)
 		{
-			bgCmdList->ClearDepthStencilView(view.handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depthClearValue, stencilClearValue, 0, nullptr);
+			BgList()->ClearDepthStencilView(view.handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, depthClearValue, stencilClearValue, 0, nullptr);
 		}
 		else
 		{
-			bgCmdList->ClearRenderTargetView(view.handle, renderTargetClearColour, 0, nullptr);
+			BgList()->ClearRenderTargetView(view.handle, renderTargetClearColour, 0, nullptr);
 		}
 
 		if (homeState != clearState)
 		{
 			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-			bgCmdList->ResourceBarrier(1, &barrier);
+			BgList()->ResourceBarrier(1, &barrier);
 		}
 
 		resource.initialized = true;
@@ -2853,13 +2894,29 @@ static void ClearUninitializedTargets()
 
 // Close the background list and submit it, followed by [work] if given (in the same ExecuteCommandLists, so the background work runs first).
 // The background list is left closed; callers reopen it on the allocator they want
+// Submit the background list (if anything was recorded on it) ahead of [work] (if given). The background list is always closed, so
+// callers can reset it afterwards either way
 static void SubmitBackgroundList(ID3D12CommandList* work)
 {
 	HRESULT hr = bgCmdList->Close();
 	assert(SUCCEEDED(hr));
 
-	ID3D12CommandList* cmds[2] = { bgCmdList.Get(), work };
-	gfxQueue->ExecuteCommandLists((work != nullptr) ? 2 : 1, cmds);
+	ID3D12CommandList* cmds[2] = {};
+	uint32_t numCmds = 0;
+	if (bgCmdListUsed)
+	{
+		cmds[numCmds++] = bgCmdList.Get();
+		bgCmdListUsed = false;
+	}
+	if (work != nullptr)
+	{
+		cmds[numCmds++] = work;
+	}
+
+	if (numCmds > 0)
+	{
+		gfxQueue->ExecuteCommandLists(numCmds, cmds);
+	}
 }
 
 // Hand a frame version back to the CPU once the GPU has finished with it: resolve its readbacks, release its short-term resources,
@@ -2895,6 +2952,11 @@ void DXWrapper::IssueWork(DataHandle<D3D_CMD_LIST> work, bool issueSynchronous, 
 	// Render-targets and depth-stencils that nothing has written yet get one clear before their first use
 	ClearUninitializedTargets();
 
+	// Baked lists are replayed for the frame version they were recorded for; that version's back-buffer must be the one we're drawing to
+	assert(!cmdListsOpen[work.index] && "Command lists must be baked (closed) before they're issued");
+	assert(cmdListVersions[work.index] == currVersion && "Issued a command list baked for a different frame version");
+	assert(currBackBuffer == currVersion && "Frame versions and back-buffers have drifted apart");
+
 	// Submit any pending background commands + the given work-block, then reopen the background list (still in this frame version)
 	SubmitBackgroundList(cmdLists[work.index].Get());
 	const HRESULT success = bgCmdList->Reset(frameVersions[currVersion].bgCmdAlloc.Get(), nullptr);
@@ -2907,35 +2969,17 @@ void DXWrapper::PresentLastFrame()
 {
 	FrameVersion& finishedVersion = frameVersions[currVersion];
 
-	// Finish the frame's background work: uploads scheduled after the frame's last IssueWork, readback copies (recorded here, after every pipeline
-	// issued this frame, so they see this frame's results), and the back-buffer's return to PRESENT
+	// Finish the frame's background work, if there is any: uploads scheduled after the frame's last IssueWork, and readback copies
+	// (recorded here, after every pipeline issued this frame, so they see this frame's results).
+	// The back-buffer is already back in PRESENT; the baked list that drew to it put it there (ReturnBackBufferForPresent)
 	RecordPendingUploads();
 	RecordReadbacks(finishedVersion);
-
-	if (dirtyBackBuffer)
-	{
-		D3D12_RESOURCE_BARRIER transition;
-		transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-
-		swapChain->GetBuffer(currBackBuffer, IID_PPV_ARGS(&transition.Transition.pResource));
-
-		transition.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-		transition.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-		transition.Transition.Subresource = 0;
-
-		transition.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-
-		bgCmdList->ResourceBarrier(1, &transition);
-		transition.Transition.pResource->Release(); // GetBuffer AddRefs
-		dirtyBackBuffer = false;
-	}
-
-	SubmitBackgroundList(nullptr); // Always submitted, even if empty; that's legal and keeps the bookkeeping simple
+	SubmitBackgroundList(nullptr);
 
 	swapChain->Present(1, 0);
 
 	// Mark the end of this frame's GPU work, then move on to the next frame version + back-buffer.
-	// The back-buffer index comes from the swap chain rather than the version: they cycle at different rates if numBackBuffers != numFramesInFlight
+	// These advance in lockstep (IssueWork asserts it); the back-buffer index is still read from the swap chain, so a drift would be caught rather than hidden
 	finishedVersion.fenceValue = SignalQueue();
 	currVersion = (currVersion + 1) % XPlatConstants::numFramesInFlight;
 	currBackBuffer = static_cast<uint8_t>(swapChain->GetCurrentBackBufferIndex());
